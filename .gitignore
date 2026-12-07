@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/target/
+*.rs.bk
+
+# WASM / JS build outputs
+/pkg/
+/dist/
+**/node_modules/
+.wasm-pack/
+*.wasm
+!web/static/**/*.wasm
+
+# Go
+/bin/
+**/*.test
+coverage.out
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+# Tool state
+.alkaid0/
+
+
+# Local runtime data
+/data/
+/renders/
+*.log
