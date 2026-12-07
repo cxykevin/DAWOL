@@ -360,18 +360,26 @@ CI 任务：`cargo fmt --check`、`clippy -D warnings`、`cargo test`、`wasm32`
 | AGPL 供源/许可审计 | 合规风险 | 自动源码包、SBOM、`/source` 巡检、LGPL 禁入 |
 | 范围膨胀 | 延期 | 严格按 M0–M8 退出标准；非目标不进 v1 |
 
-## 11. 待确认
+## 11. 已确认决策（2026-12-07）
 
-1. **relay 部署**：默认随 `dawd` 一起提供（可关闭），还是必须独立入口？
-2. **子工程默认 `conform`**：是否符合你的 tempo 预期？`absolute` 下子 tempo 变化是否冻结首遍秒长？
-3. **协作权限**：v1 文档级 ACL 是否够用？是否需要轨道级权限？
-4. **E2E 加密**：v1 接受 TLS + 服务端 ACL，还是必须端到端？
-5. **离线时长**：默认允许离线 1 小时合并，是否要可配置更长？
-6. **AGPL 供源**：是否接受“每个对外版本必须提供可下载源码包”的运维要求？
-7. **SF3**：是否必须一等支持（会影响 LGPL/解析器选择）？
-8. **渲染部署**：`daw-render` 自建/桌面可选，还是必须云 GPU？神经模型供应商是否已定？
-9. **WebMCP 验收**：浏览器 `navigator.modelContext` 是否进 v1，还是只验收服务端 MCP？
-10. **字体/商标**：UI 字体与产品名是否已定？OFL 子集化需复核 RFN。
+用户已确认第 1–6 项，以下为锁定口径，后续实现不再反复：
+
+1. **relay 部署**：默认随 `dawd` 一起提供，可关闭；同源多标签可无 relay，远程协作需要 relay。
+2. **子工程时间**：默认 `conform`（按 beat）；`absolute` 下子 tempo 变化冻结首遍秒长，显式警告 drift。
+3. **协作权限**：v1 文档级 ACL；轨道级权限排后续版本。
+4. **E2E 加密**：v1 不做，TLS + 服务端 ACL + 审计；E2E 后续。
+5. **离线时长**：默认 1 小时可合并，配置可调；超过上限提示并禁止继续离线写入。
+6. **AGPL 供源**：接受；每个对外版本提供免登录源码包、校验和、`/source` 与镜像内 `SOURCE`。
+7. **SF3**：v1 只承诺 SF2；SF3 实验特性，未支持时 `E_UNSUPPORTED_SF3`，不引入 LGPL 到浏览器 bundle。
+8. **渲染部署**：`daw-render` 可自建/桌面/云端；神经模型供应商未定，先留 `Instrument` 接口与回退。
+9. **WebMCP 验收**：服务端 MCP 进 v1；浏览器 `navigator.modelContext` 特性探测，可用则启用。
+10. **字体/商标**：随包字体用 OFL；产品名暂定 DAWOL，发布前复核 RFN 与商标。
+
+## 11.1 开源与协作方式
+
+- 仓库：`https://github.com/cxykevin/DAWOL`，**public**，AGPL-3.0-or-later。
+- 开发方式：full vibe coding；M0 起用递归 workflow 子代理并行实现，主代理负责契约、合并与验证。
+- 任何子代理不得改写 `docs/PLAN.md` 的已确认决策；变更先提 issue/PR。
 
 ## 12. 下一步（M0 立即执行）
 

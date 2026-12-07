@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 DAWOL contributors
+
+package httpapi_test
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/cxykevin/dawol/backend/dawd/internal/httpapi"
+	"github.com/cxykevin/dawol/backend/shared"
+)
+
+func newHandler(t *testing.T) http.Handler {
+	t.Helper()
+	handler, err := httpapi.New(httpapi.Config{
+		Root:    t.TempDir(),
+		Version: shared.NewVersionInfo("dawd"),
+	})
+	if err != nil {
+		t.Fatalf("httpapi.New: %v", err)
+	}
+	return handler
+}
+
+func serve(h http.Handler, method, target string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, body)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func mustStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rec.Code != want {
+		t.Fatalf("status = %d, want %d; body: %s", rec.Code, want, rec.Body.String())
+	}
+}
+
+func TestVersionAndHealth(t *testing.T) {
+	h := newHandler(t)
+
+	rec := serve(h, http.MethodGet, "/v1/version", nil, nil)
+	mustStatus(t, rec, http.StatusOK)
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want JSON", ct)
+	}
+	var info shared.VersionInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+		t.Fatalf("decode version: %v", err)
+	}
+	if info.Service != "dawd" {
+		t.Errorf("service = %q, want dawd", info.Service)
+	}
+	if info.License != shared.License {
+		t.Errorf("license = %q, want %q", info.License, shared.License)
+	}
+	if got := rec.Header().Get("Dawol-Version"); got != info.Version {
+		t.Errorf("Dawol-Version = %q, want %q", got, info.Version)
+	}
+
+	mustStatus(t, serve(h, http.MethodGet, "/livez", nil, nil), http.StatusOK)
+	mustStatus(t, serve(h, http.MethodGet, "/readyz", nil, nil), http.StatusOK)
+}
+
+func TestSourceEndpoint(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("DAWOL_SOURCE_FILE", "")
+	h := newHandler(t)
+
+	rec := serve(h, http.MethodGet, "/source", nil, nil)
+	mustStatus(t, rec, http.StatusFound)
+	if got := rec.Header().Get("Location"); got != shared.SourceURL {
+		t.Fatalf("Location = %q, want %q", got, shared.SourceURL)
+	}
+
+	file := t.TempDir() + "/SOURCE"
+	if err := os.WriteFile(file, []byte("DAWOL source\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DAWOL_SOURCE_FILE", file)
+	rec = serve(h, http.MethodGet, "/source", nil, nil)
+	mustStatus(t, rec, http.StatusOK)
+	if !strings.Contains(rec.Body.String(), "DAWOL source") {
+		t.Fatalf("source body = %q", rec.Body.String())
+	}
+}
+
+func TestPutPreconditions(t *testing.T) {
+	h := newHandler(t)
+
+	mustStatus(t, serve(h, "MKCOL", "/dav/proj", nil, nil), http.StatusCreated)
+
+	rec := serve(h, http.MethodPut, "/dav/proj/project.json", strings.NewReader(`{"name":"first"}`), nil)
+	mustStatus(t, rec, http.StatusCreated)
+	firstETag := rec.Header().Get("ETag")
+	if !strings.HasPrefix(firstETag, `"sha256:`) || len(firstETag) != len(`"sha256:0123456789abcdef"`) {
+		t.Fatalf("unexpected ETag %q", firstETag)
+	}
+
+	// A stale If-Match must not overwrite the file.
+	rec = serve(h, http.MethodPut, "/dav/proj/project.json",
+		strings.NewReader(`{"name":"stale"}`),
+		map[string]string{"If-Match": `"sha256:0000000000000000"`})
+	mustStatus(t, rec, http.StatusPreconditionFailed)
+	if ct := rec.Header().Get("Content-Type"); ct != shared.ProblemContentType {
+		t.Errorf("problem Content-Type = %q, want %q", ct, shared.ProblemContentType)
+	}
+
+	// Creating an existing resource with If-None-Match: * must fail too.
+	rec = serve(h, http.MethodPut, "/dav/proj/project.json",
+		strings.NewReader(`{"name":"duplicate"}`),
+		map[string]string{"If-None-Match": "*"})
+	mustStatus(t, rec, http.StatusPreconditionFailed)
+
+	// If-Match on a missing resource cannot succeed.
+	rec = serve(h, http.MethodPut, "/dav/proj/missing.json",
+		strings.NewReader(`{}`),
+		map[string]string{"If-Match": "*"})
+	mustStatus(t, rec, http.StatusPreconditionFailed)
+
+	// The matching ETag allows the update and produces a new ETag.
+	rec = serve(h, http.MethodPut, "/dav/proj/project.json",
+		strings.NewReader(`{"name":"second"}`),
+		map[string]string{"If-Match": firstETag})
+	mustStatus(t, rec, http.StatusNoContent)
+	secondETag := rec.Header().Get("ETag")
+	if secondETag == "" || secondETag == firstETag {
+		t.Fatalf("ETag did not change after update: first=%q second=%q", firstETag, secondETag)
+	}
+
+	// The rejected writes must not have modified the body.
+	rec = serve(h, http.MethodGet, "/dav/proj/project.json", nil, nil)
+	mustStatus(t, rec, http.StatusOK)
+	if got := rec.Body.String(); got != `{"name":"second"}` {
+		t.Fatalf("body = %q, want the accepted write", got)
+	}
+}
+
+func TestRangeRequest(t *testing.T) {
+	h := newHandler(t)
+	mustStatus(t, serve(h, "MKCOL", "/dav/files", nil, nil), http.StatusCreated)
+	mustStatus(t, serve(h, http.MethodPut, "/dav/files/data.bin", strings.NewReader("0123456789"), nil), http.StatusCreated)
+
+	rec := serve(h, http.MethodGet, "/dav/files/data.bin", nil, map[string]string{"Range": "bytes=2-5"})
+	mustStatus(t, rec, http.StatusPartialContent)
+	if got := rec.Body.String(); got != "2345" {
+		t.Errorf("body = %q, want 2345", got)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 2-5/10" {
+		t.Errorf("Content-Range = %q, want bytes 2-5/10", got)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "4" {
+		t.Errorf("Content-Length = %q, want 4", got)
+	}
+}
+
+func TestPropfindDepth0And1(t *testing.T) {
+	h := newHandler(t)
+	mustStatus(t, serve(h, "MKCOL", "/dav/proj", nil, nil), http.StatusCreated)
+	mustStatus(t, serve(h, http.MethodPut, "/dav/proj/a.txt", strings.NewReader("hello"), nil), http.StatusCreated)
+
+	rec := serve(h, "PROPFIND", "/dav/proj", nil, map[string]string{"Depth": "1"})
+	mustStatus(t, rec, http.StatusMultiStatus)
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/xml") {
+		t.Errorf("Content-Type = %q, want XML", ct)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"<D:multistatus",
+		"<D:href>/dav/proj/</D:href>",
+		"<D:href>/dav/proj/a.txt</D:href>",
+		"<D:collection>",
+		"<D:getetag>",
+		"<D:getcontentlength>5</D:getcontentlength>",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("PROPFIND response missing %q:\n%s", want, body)
+		}
+	}
+
+	rec = serve(h, "PROPFIND", "/dav/proj", nil, map[string]string{"Depth": "0"})
+	mustStatus(t, rec, http.StatusMultiStatus)
+	if got := strings.Count(rec.Body.String(), "<D:response>"); got != 1 {
+		t.Errorf("Depth 0 returned %d responses, want 1", got)
+	}
+
+	mustStatus(t, serve(h, "PROPFIND", "/dav/proj", nil, map[string]string{"Depth": "infinity"}), http.StatusBadRequest)
+}
+
+func TestMoveAndDelete(t *testing.T) {
+	h := newHandler(t)
+	mustStatus(t, serve(h, "MKCOL", "/dav/a", nil, nil), http.StatusCreated)
+	mustStatus(t, serve(h, "MKCOL", "/dav/b", nil, nil), http.StatusCreated)
+	mustStatus(t, serve(h, http.MethodPut, "/dav/a/file.txt", strings.NewReader("data"), nil), http.StatusCreated)
+
+	rec := serve(h, "MOVE", "/dav/a/file.txt", nil, map[string]string{"Destination": "/dav/b/file.txt"})
+	mustStatus(t, rec, http.StatusCreated)
+	mustStatus(t, serve(h, http.MethodGet, "/dav/a/file.txt", nil, nil), http.StatusNotFound)
+	mustStatus(t, serve(h, http.MethodGet, "/dav/b/file.txt", nil, nil), http.StatusOK)
+
+	mustStatus(t, serve(h, http.MethodDelete, "/dav/b/file.txt", nil, nil), http.StatusNoContent)
+	mustStatus(t, serve(h, http.MethodGet, "/dav/b/file.txt", nil, nil), http.StatusNotFound)
+}

@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "project.list",
+      "description": "List projects visible to the caller.",
+      "scope": "project:ro",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+      "name": "project.read",
+      "description": "Read a project export view at a given version vector.",
+      "scope": "project:ro",
+      "inputSchema": {
+        "type": "object",
+        "required": ["docId"],
+        "properties": {
+          "docId": { "type": "string" },
+          "vv": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project.patch",
+      "description": "Apply a structured patch to a project with optimistic concurrency.",
+      "scope": "project:rw",
+      "inputSchema": {
+        "type": "object",
+        "required": ["docId", "baseVV", "patch"],
+        "properties": {
+          "docId": { "type": "string" },
+          "baseVV": { "type": "string" },
+          "patch": { "type": "object" },
+          "idempotencyKey": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "dav.list",
+      "description": "List a WebDAV collection.",
+      "scope": "dav:ro",
+      "inputSchema": {
+        "type": "object",
+        "required": ["path"],
+        "properties": { "path": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "dav.stat",
+      "description": "Stat a WebDAV resource.",
+      "scope": "dav:ro",
+      "inputSchema": {
+        "type": "object",
+        "required": ["path"],
+        "properties": { "path": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "collab.presence",
+      "description": "Read current collaborators for a document (no document content).",
+      "scope": "collab:ro",
+      "inputSchema": {
+        "type": "object",
+        "required": ["docId"],
+        "properties": { "docId": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "collab.undo",
+      "description": "Undo the caller's own last operation in a document.",
+      "scope": "collab:rw",
+      "inputSchema": {
+        "type": "object",
+        "required": ["docId"],
+        "properties": { "docId": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "render.submit",
+      "description": "Submit a render job from an immutable snapshot bundle.",
+      "scope": "render:rw",
+      "inputSchema": {
+        "type": "object",
+        "required": ["snapshot", "range", "audio"],
+        "properties": {
+          "snapshot": { "type": "object" },
+          "range": { "type": "object" },
+          "audio": { "type": "object" },
+          "stems": { "type": "array", "items": { "type": "string" } },
+          "engine": { "type": "object" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "render.status",
+      "description": "Read a render job status.",
+      "scope": "render:ro",
+      "inputSchema": {
+        "type": "object",
+        "required": ["jobId"],
+        "properties": { "jobId": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "render.cancel",
+      "description": "Cancel a render job.",
+      "scope": "render:rw",
+      "inputSchema": {
+        "type": "object",
+        "required": ["jobId"],
+        "properties": { "jobId": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "share.create",
+      "description": "Create a read-only share link for a document.",
+      "scope": "share:rw",
+      "inputSchema": {
+        "type": "object",
+        "required": ["docId"],
+        "properties": {
+          "docId": { "type": "string" },
+          "expiresInSeconds": { "type": "integer", "minimum": 60 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "share.revoke",
+      "description": "Revoke a share link.",
+      "scope": "share:rw",
+      "inputSchema": {
+        "type": "object",
+        "required": ["shareId"],
+        "properties": { "shareId": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "asset.putRef",
+      "description": "Register an already-uploaded content-addressed asset.",
+      "scope": "asset:rw",
+      "inputSchema": {
+        "type": "object",
+        "required": ["sha256", "kind", "bytes"],
+        "properties": {
+          "sha256": { "type": "string" },
+          "kind": { "type": "string" },
+          "bytes": { "type": "integer" }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}

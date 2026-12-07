@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>DAWOL</title>
+    <style>
+      :root { color-scheme: dark; }
+      html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: ui-sans-serif, system-ui, sans-serif; }
+      #app { position: fixed; inset: 0; }
+      canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+      #fallback { padding: 2rem; line-height: 1.6; }
+      #fallback code { background: #222; padding: .1rem .35rem; border-radius: .25rem; }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="dawol-canvas" aria-label="DAWOL 编辑器"></canvas>
+    </div>
+    <noscript><div id="fallback">DAWOL 需要启用 JavaScript 与 WebAssembly。</div></noscript>
+    <script type="module">
+      import init, { start } from "../pkg/daw_app.js";
+      try {
+        await init();
+        start("dawol-canvas");
+      } catch (err) {
+        document.getElementById("app").innerHTML =
+          `<div id="fallback"><h1>DAWOL 无法启动</h1><p>${String(err)}</p>
+           <p>请检查浏览器是否支持 WebAssembly、WebGL2 与 AudioWorklet。</p></div>`;
+      }
+    </script>
+  </body>
+</html>

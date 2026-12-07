@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "daw-collab-ui"
+description = "Presence, connection state and compound clip view models for DAWOL collaboration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+daw-model = { path = "../daw-model" }

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "daw-app"
+description = "WASM entry point and M0 canvas shell for DAWOL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+console_error_panic_hook.workspace = true
+daw-model = { path = "../daw-model" }
+daw-ui = { path = "../daw-ui" }
+daw-render = { path = "../daw-render" }
+daw-pianoroll = { path = "../daw-pianoroll" }
+daw-collab = { path = "../daw-collab" }
+daw-collab-ui = { path = "../daw-collab-ui" }

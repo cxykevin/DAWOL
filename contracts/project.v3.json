@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/cxykevin/DAWOL/contracts/project.v3.json",
+  "title": "DAWOL project export v3",
+  "type": "object",
+  "required": ["format", "version", "minReader", "id", "name", "tempo", "tracks"],
+  "properties": {
+    "format": { "const": "dawol.project" },
+    "version": { "const": 3 },
+    "minReader": { "type": "integer", "minimum": 1, "maximum": 3 },
+    "id": { "type": "string", "minLength": 1 },
+    "name": { "type": "string" },
+    "rev": { "type": "integer", "minimum": 0 },
+    "vv": { "type": "string" },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "modifiedAt": { "type": "string", "format": "date-time" },
+    "tempo": {
+      "type": "object",
+      "required": ["bpm", "ppq"],
+      "properties": {
+        "bpm": { "type": "number", "minimum": 20, "maximum": 999 },
+        "timeSig": {
+          "type": "array",
+          "prefixItems": [{ "type": "integer", "minimum": 1 }, { "type": "integer", "minimum": 1 }],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "swing": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ppq": { "const": 960 }
+      },
+      "additionalProperties": true
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["sha256", "kind"],
+        "properties": {
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "kind": { "enum": ["sf2", "sf3", "audio", "sample", "impulse"] },
+          "bytes": { "type": "integer", "minimum": 0 },
+          "license": { "type": "object" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "type", "name"],
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "enum": ["midi", "audio", "subproject"] },
+          "name": { "type": "string" },
+          "color": { "type": "string" },
+          "instrument": {
+            "type": "object",
+            "properties": {
+              "kind": { "type": "string" },
+              "asset": { "type": "string" },
+              "bank": { "type": "integer" },
+              "program": { "type": "integer" }
+            },
+            "additionalProperties": true
+          },
+          "clips": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "start", "length"],
+              "properties": {
+                "id": { "type": "string" },
+                "start": { "type": "integer", "minimum": 0 },
+                "length": { "type": "integer", "minimum": 0 },
+                "loop": { "type": "integer", "minimum": 0 },
+                "gainDb": { "type": "number" },
+                "notes": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "prefixItems": [
+                      { "type": "integer", "minimum": 0, "maximum": 127 },
+                      { "type": "integer", "minimum": 0 },
+                      { "type": "integer", "minimum": 0 },
+                      { "type": "integer", "minimum": 1, "maximum": 127 },
+                      { "type": "string" }
+                    ],
+                    "minItems": 4,
+                    "maxItems": 5
+                  }
+                },
+                "automation": { "type": "array" }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "subprojects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "docId", "path", "offset", "length"],
+        "properties": {
+          "id": { "type": "string" },
+          "docId": { "type": "string" },
+          "path": { "type": "string" },
+          "offset": { "type": "integer", "minimum": 0 },
+          "length": { "type": "integer", "minimum": 0 },
+          "gainDb": { "type": "number" },
+          "mute": { "type": "boolean" },
+          "color": { "type": "string" },
+          "timeMode": { "enum": ["conform", "absolute"] },
+          "loop": { "type": "integer", "minimum": 0 },
+          "pinnedVV": { "type": ["string", "null"] }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

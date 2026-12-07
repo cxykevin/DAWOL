@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo check -p daw-app --target wasm32-unknown-unknown
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+          cache-dependency-path: backend/**/go.sum
+      - name: Vet and test Go modules
+        run: |
+          for d in backend/shared backend/dawd backend/relay backend/render; do
+            echo "== $d"
+            (cd "$d" && go vet ./... && go test ./...)
+          done
+
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate JSON contracts
+        run: |
+          python -m json.tool contracts/project.v3.json > /dev/null
+          python -m json.tool contracts/mcp/tools.v1.json > /dev/null
+
+  license:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check license present
+        run: test -s LICENSE && grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" LICENSE

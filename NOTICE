@@ -1,0 +1,35 @@
+DAWOL
+Copyright (C) 2026 DAWOL contributors
+
+This product includes third-party software. The authoritative list is the SBOM
+generated for each release; the table below records the planned core components
+at M0.
+
+Rust crates (planned / workspace):
+  wgpu                 MIT OR Apache-2.0
+  cosmic-text          MIT
+  fontdue              MIT OR Apache-2.0
+  rustysynth           MIT
+  QuickJS-NG           MIT
+  Loro                 MIT
+  serde / serde_json   MIT OR Apache-2.0
+  thiserror            MIT OR Apache-2.0
+  sha2                 MIT OR Apache-2.0
+  wasm-bindgen         MIT OR Apache-2.0
+  web-sys / js-sys     MIT OR Apache-2.0
+
+Go modules:
+  github.com/coder/websocket       ISC
+  github.com/emersion/go-webdav    MIT
+  github.com/tetratelabs/wazero    Apache-2.0
+  github.com/jackc/pgx/v5          MIT
+  github.com/redis/go-redis/v9     BSD-2-Clause
+
+Fonts:
+  UI/CJK fonts are not bundled yet. When added, each font must ship its OFL.txt
+  and copyright notice; Reserved Font Name (RFN) rules apply to subsets.
+
+SoundFonts / samples / neural model weights are user-provided and are not
+licensed by DAWOL. Their licenses must be recorded in project metadata.
+
+DAWOL itself is licensed under AGPL-3.0-or-later; see LICENSE.

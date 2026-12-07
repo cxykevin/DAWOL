@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Piano roll indexing and viewport math.
+//!
+//! The piano roll must show a small slice of a project that can contain 100k
+//! notes.  [`NoteIndex`] buckets notes by pitch, sorts each bucket by start
+//! tick and keeps a prefix maximum of note ends; a rectangle query then visits
+//! only the notes that can overlap the visible tick window.
+//!
+//! ```
+//! use daw_model::Note;
+//! use daw_pianoroll::NoteIndex;
+//!
+//! let notes = [Note {
+//!     id: "n1".into(),
+//!     pitch: 60,
+//!     tick: 0,
+//!     dur: 480,
+//!     velocity: 100,
+//! }];
+//! let index = NoteIndex::build(&notes);
+//! assert_eq!(index.query(60, 60, 0, 120), vec![0]);
+//! assert!(index.query(61, 72, 0, 120).is_empty());
+//! ```
+
+#![forbid(unsafe_code)]
+
+pub mod index;
+pub mod viewport;
+
+pub use index::NoteIndex;
+pub use viewport::Viewport;

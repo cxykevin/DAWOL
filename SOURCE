@@ -1,0 +1,21 @@
+DAWOL corresponding source
+==========================
+
+Project: https://github.com/cxykevin/DAWOL
+License: AGPL-3.0-or-later (see LICENSE and NOTICE)
+
+M0 build from a clean checkout:
+
+  rustup target add wasm32-unknown-unknown
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  ./tools/build-wasm.sh
+
+  for d in backend/shared backend/dawd backend/relay backend/render; do
+    (cd "$d" && go test ./...)
+  done
+
+The exact source for a deployed build must be the matching git commit.
+Set DAWOL_SOURCE_URL to a downloadable source archive when operating a
+public network instance; dawd serves this file at GET /source.

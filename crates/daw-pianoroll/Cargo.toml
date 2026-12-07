@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "daw-pianoroll"
+description = "Pitch-bucketed note index and tick viewport math for the DAWOL piano roll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+daw-model = { path = "../daw-model" }

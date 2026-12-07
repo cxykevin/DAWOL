@@ -21,8 +21,14 @@ WebDAV-first, browser-native digital audio workstation.
 
 ## Status
 
-Planning complete (v2); implementation not started. The roadmap and acceptance
-criteria are in [docs/PLAN.md](docs/PLAN.md).
+M0 baseline is in place: a 13-crate Rust workspace (model, collab, storage, DSP,
+audio host, scripting, MCP, UI, render, text, piano roll, collab UI, app) and
+the three Go services (`dawd`, `daw-relay`, `daw-render`) build and test
+locally. `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `go vet` and
+`go test` pass. The remaining de-risking prototypes (wgpu/Baseline, AudioWorklet,
+QuickJS wasm, Loro adapter, browser wasm build) and the exact local blockers are
+tracked in [docs/M0.md](docs/M0.md). The roadmap and acceptance criteria are in
+[docs/PLAN.md](docs/PLAN.md).
 
 Detailed design:
 

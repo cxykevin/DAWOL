@@ -1,0 +1,8 @@
+go 1.27
+
+use (
+	./backend/dawd
+	./backend/relay
+	./backend/render
+	./backend/shared
+)
