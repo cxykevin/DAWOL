@@ -46,5 +46,5 @@ Detailed design:
 
 DAWOL is licensed under **AGPL-3.0-or-later**. See [LICENSE](LICENSE).
 If you run a modified version as a network service, you must offer its
-corresponding source to users (AGPL section 13); the planned `/source` endpoint
-and container `SOURCE` file are part of that compliance story.
+corresponding source to users (AGPL section 13); the provided `/source` endpoint
+and repository `SOURCE` file are part of that compliance story.

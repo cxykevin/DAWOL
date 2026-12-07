@@ -17,5 +17,5 @@ M0 build from a clean checkout:
   done
 
 The exact source for a deployed build must be the matching git commit.
-Set DAWOL_SOURCE_URL to a downloadable source archive when operating a
-public network instance; dawd serves this file at GET /source.
+Set DAWOL_SOURCE_FILE to a downloadable source archive when operating a
+public network instance; dawd serves that file (or SOURCE) at GET /source.
