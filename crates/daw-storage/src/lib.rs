@@ -15,11 +15,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod autosave;
+pub mod compaction;
 pub mod oplog;
 pub mod repo;
 pub mod webdav;
 
 pub use autosave::{AutoSave, AutoSaveCoordinator, FlushReason};
+pub use compaction::{
+    CompactionLease, CompactionLeaseManager, CompactionPolicy, CompactionReason, CompactionStatus,
+    LeaseError, DEFAULT_COMPACTION_INTERVAL_MS, DEFAULT_LEASE_TTL_MS, DEFAULT_MAX_UPDATE_BYTES,
+    DEFAULT_MAX_UPDATE_SEGMENTS,
+};
 pub use oplog::{OpLog, OpLogEntry, MAX_UPDATE_BYTES};
 pub use repo::{
     decode_update_segment, encode_update_segment, DecodedUpdate, LoadedProject, ProjectRepo,

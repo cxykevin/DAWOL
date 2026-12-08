@@ -10,6 +10,7 @@ use daw_model::{Project, ProjectError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::compaction::{CompactionPolicy, CompactionReason, CompactionStatus};
 use crate::oplog::MAX_UPDATE_BYTES;
 use crate::{
     etag_for, segment_name, StorageError, StorageProvider, UpdateMeta, UpdateSegmentHeader,
@@ -265,6 +266,34 @@ impl ProjectRepo {
     /// Lists stored snapshots (full paths, sorted).
     pub fn list_snapshots(&self) -> Result<Vec<String>, RepoError> {
         Ok(self.storage.list(&self.join(SNAPSHOTS_DIR))?)
+    }
+
+    /// Counts update segments, encoded update bytes and snapshots.
+    ///
+    /// Bytes are the actual encoded segment sizes, including the header, so a
+    /// WebDAV byte quota and this status agree.
+    pub fn compaction_status(&self) -> Result<CompactionStatus, RepoError> {
+        let update_paths = self.list_updates()?;
+        let mut update_bytes = 0usize;
+        for path in &update_paths {
+            update_bytes = update_bytes.saturating_add(self.read(path)?.len());
+        }
+        Ok(CompactionStatus {
+            update_segments: update_paths.len(),
+            update_bytes,
+            snapshots: self.list_snapshots()?.len(),
+        })
+    }
+
+    /// Returns why the policy wants compaction for this project.
+    pub fn compaction_due(
+        &self,
+        policy: &CompactionPolicy,
+        now_ms: u64,
+        last_compaction_ms: Option<u64>,
+    ) -> Result<Option<CompactionReason>, RepoError> {
+        let status = self.compaction_status()?;
+        Ok(policy.due(&status, now_ms, last_compaction_ms))
     }
 
     /// Collects deterministic recovery inputs when `project.json` is absent.
@@ -702,6 +731,33 @@ mod tests {
             .map(|snapshot| (snapshot.path.clone(), snapshot.payload.clone()))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn compaction_status_counts_updates_bytes_and_snapshots() {
+        let mut repo = repo("projects/p12");
+        let first = repo.append_update("prj_1", "c1", 1, "vv1", b"a").unwrap();
+        let second = repo.append_update("prj_1", "c2", 1, "vv2", b"bb").unwrap();
+        repo.save_snapshot("vv-base", b"snap").unwrap();
+
+        let status = repo.compaction_status().unwrap();
+        assert_eq!(status.update_segments, 2);
+        assert_eq!(status.snapshots, 1);
+        let expected_bytes = repo.read(&first).unwrap().len() + repo.read(&second).unwrap().len();
+        assert_eq!(status.update_bytes, expected_bytes);
+
+        let policy = CompactionPolicy::new(2, usize::MAX, 60_000);
+        assert_eq!(
+            repo.compaction_due(&policy, 0, Some(0)).unwrap(),
+            Some(CompactionReason::SegmentCount)
+        );
+
+        let empty = self::repo("projects/p13");
+        assert_eq!(
+            empty.compaction_status().unwrap(),
+            CompactionStatus::default()
+        );
+        assert!(empty.compaction_due(&policy, 0, None).unwrap().is_none());
     }
 
     #[test]
