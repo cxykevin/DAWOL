@@ -6,6 +6,10 @@
 //! timer; callers pass the current monotonic milliseconds and act on the
 //! returned flush reason.
 
+use daw_model::Project;
+
+use crate::repo::{ProjectRepo, RepoError};
+
 /// Why a flush is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushReason {
@@ -102,9 +106,77 @@ impl AutoSave {
     }
 }
 
+/// Couples the idle/max-age scheduler to `ProjectRepo::save`.
+///
+/// The coordinator owns the repository and the last successfully written
+/// ETag, so callers only supply the current project. A failed save leaves the
+/// scheduler dirty for a later retry.
+pub struct AutoSaveCoordinator {
+    repo: ProjectRepo,
+    scheduler: AutoSave,
+    etag: Option<String>,
+}
+
+impl AutoSaveCoordinator {
+    /// Creates a coordinator and remembers the ETag of an existing view.
+    pub fn new(repo: ProjectRepo, idle_ms: u64, max_ms: u64) -> Result<Self, RepoError> {
+        let etag = repo.load()?.map(|loaded| loaded.etag);
+        Ok(Self {
+            repo,
+            scheduler: AutoSave::new(idle_ms, max_ms),
+            etag,
+        })
+    }
+
+    #[must_use]
+    pub fn repo(&self) -> &ProjectRepo {
+        &self.repo
+    }
+
+    #[must_use]
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.scheduler.is_dirty()
+    }
+
+    pub fn mark_dirty(&mut self, now_ms: u64) {
+        self.scheduler.mark_dirty(now_ms);
+    }
+
+    pub fn request_flush(&mut self) {
+        self.scheduler.request_flush();
+    }
+
+    /// Saves when the scheduler says a flush is due.
+    ///
+    /// Returns the new ETag, or `None` when the content is clean or the idle
+    /// window has not elapsed. `FlushReason` itself is intentionally not
+    /// returned; callers act on the save, not on the timer reason.
+    pub fn flush_if_due(
+        &mut self,
+        now_ms: u64,
+        project: &Project,
+    ) -> Result<Option<String>, RepoError> {
+        if self.scheduler.due(now_ms).is_none() {
+            return Ok(None);
+        }
+        let etag = self.repo.save(project, self.etag.as_deref())?;
+        self.etag = Some(etag.clone());
+        self.scheduler.mark_flushed();
+        Ok(Some(etag))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use daw_model::Project;
+
     use super::*;
+    use crate::MemoryStorage;
 
     #[test]
     fn does_not_flush_before_idle() {
@@ -142,5 +214,61 @@ mod tests {
         assert_eq!(save.due(1_001), Some(FlushReason::Immediate));
         save.mark_flushed();
         assert_eq!(save.due(1_002), None);
+    }
+
+    #[test]
+    fn coordinator_saves_after_idle_and_tracks_etag() {
+        let repo = ProjectRepo::new(Box::new(MemoryStorage::new()), "projects/auto1").unwrap();
+        let mut coordinator = AutoSaveCoordinator::new(repo, 2_000, 15_000).unwrap();
+        assert!(coordinator.etag().is_none());
+
+        coordinator.mark_dirty(1_000);
+        assert_eq!(
+            coordinator.flush_if_due(2_999, &Project::demo()).unwrap(),
+            None
+        );
+        assert!(coordinator.is_dirty());
+
+        let first = coordinator
+            .flush_if_due(3_000, &Project::demo())
+            .unwrap()
+            .expect("save");
+        assert_eq!(coordinator.etag(), Some(first.as_str()));
+        assert!(!coordinator.is_dirty());
+        let loaded = coordinator.repo().load().unwrap().expect("project");
+        assert_eq!(loaded.project.rev, 1);
+        assert_eq!(loaded.etag, first);
+    }
+
+    #[test]
+    fn coordinator_immediate_save_and_failure_keeps_dirty() {
+        let repo = ProjectRepo::new(Box::new(MemoryStorage::new()), "projects/auto2").unwrap();
+        let mut coordinator = AutoSaveCoordinator::new(repo, 2_000, 15_000).unwrap();
+        let first = coordinator.flush_if_due(1_000, &Project::demo()).unwrap();
+        assert!(first.is_none(), "clean scheduler must not save");
+
+        coordinator.mark_dirty(2_000);
+        coordinator.request_flush();
+        let second = coordinator
+            .flush_if_due(2_001, &Project::demo())
+            .unwrap()
+            .expect("immediate save");
+        assert_eq!(coordinator.repo().load().unwrap().unwrap().project.rev, 1);
+
+        coordinator.mark_dirty(3_000);
+        coordinator.request_flush();
+        let third = coordinator
+            .flush_if_due(3_001, &Project::demo())
+            .unwrap()
+            .expect("second save");
+        assert_ne!(second, third);
+        assert_eq!(coordinator.repo().load().unwrap().unwrap().project.rev, 2);
+
+        let mut bad = Project::demo();
+        bad.id = "  ".into();
+        coordinator.mark_dirty(4_000);
+        coordinator.request_flush();
+        assert!(coordinator.flush_if_due(4_001, &bad).is_err());
+        assert!(coordinator.is_dirty());
     }
 }

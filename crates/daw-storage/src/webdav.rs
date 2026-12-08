@@ -325,11 +325,16 @@ mod tests {
     struct FakeDav {
         files: BTreeMap<String, Vec<u8>>,
         requests: Vec<DavRequest>,
+        forced_status: Option<u16>,
+        propfind_body: Option<String>,
     }
 
     impl DavTransport for FakeDav {
         fn request(&mut self, request: DavRequest) -> Result<DavResponse, StorageError> {
             self.requests.push(request.clone());
+            if let Some(status) = self.forced_status {
+                return Ok(DavResponse::new(status));
+            }
             let path = request.path.clone();
             match request.method.as_str() {
                 "GET" => match self.files.get(&path) {
@@ -353,6 +358,9 @@ mod tests {
                     Ok(DavResponse::new(201))
                 }
                 "PROPFIND" => {
+                    if let Some(body) = &self.propfind_body {
+                        return Ok(DavResponse::new(207).with_body(body.clone().into_bytes()));
+                    }
                     let prefix = if path.ends_with('/') {
                         path.clone()
                     } else {
@@ -464,5 +472,46 @@ mod tests {
         let (mut storage, _) = storage();
         assert!(storage.get("../x").is_err());
         assert!(storage.put("a/%2F/b", b"x", None).is_err());
+    }
+
+    #[test]
+    fn webdav_list_normalizes_absolute_and_encoded_hrefs() {
+        let (storage, fake) = storage();
+        fake.borrow_mut().propfind_body = Some(
+            r#"<d:multistatus>
+              <d:response><d:href>https://example.com/dav/root/projects/p/a%20b.crdt?x=1</d:href></d:response>
+              <d:response><d:href>/dav/root/projects/p/c.crdt</d:href></d:response>
+            </d:multistatus>"#
+                .to_string(),
+        );
+        assert_eq!(
+            storage.list("projects/p").unwrap(),
+            vec![
+                "projects/p/a b.crdt".to_string(),
+                "projects/p/c.crdt".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn webdav_maps_backend_status() {
+        let (mut storage, fake) = storage();
+        fake.borrow_mut().forced_status = Some(500);
+        assert!(matches!(
+            storage.get("projects/p/x"),
+            Err(StorageError::Backend(_))
+        ));
+        assert!(matches!(
+            storage.put("projects/p/x", b"x", None),
+            Err(StorageError::Backend(_))
+        ));
+        assert!(matches!(
+            storage.list("projects/p"),
+            Err(StorageError::Backend(_))
+        ));
+        assert!(matches!(
+            storage.delete("projects/p/x"),
+            Err(StorageError::Backend(_))
+        ));
     }
 }

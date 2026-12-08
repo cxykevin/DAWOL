@@ -19,11 +19,12 @@ pub mod oplog;
 pub mod repo;
 pub mod webdav;
 
-pub use autosave::{AutoSave, FlushReason};
+pub use autosave::{AutoSave, AutoSaveCoordinator, FlushReason};
 pub use oplog::{OpLog, OpLogEntry, MAX_UPDATE_BYTES};
 pub use repo::{
     decode_update_segment, encode_update_segment, DecodedUpdate, LoadedProject, ProjectRepo,
-    RecoveryPlan, RepoError, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR, UPDATES_DIR,
+    RecoveryPlan, RepoError, SnapshotCandidate, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR,
+    UPDATES_DIR,
 };
 pub use webdav::{DavRequest, DavResponse, DavTransport, WebDavStorage};
 

@@ -58,11 +58,20 @@ pub struct LoadedProject {
     pub etag: String,
 }
 
+/// One immutable snapshot available to the replay callback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotCandidate {
+    pub path: String,
+    pub payload: Vec<u8>,
+}
+
 /// Inputs for rebuilding an exported view when `project.json` is missing.
+///
+/// Every snapshot is returned so the caller can pick the one whose version
+/// vector is reachable; the storage layer does not guess from a hash name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecoveryPlan {
-    pub snapshot_path: Option<String>,
-    pub snapshot: Option<Vec<u8>>,
+    pub snapshots: Vec<SnapshotCandidate>,
     pub update_paths: Vec<String>,
     pub updates: Vec<DecodedUpdate>,
 }
@@ -126,6 +135,31 @@ impl ProjectRepo {
         project: &Project,
         expected_etag: Option<&str>,
     ) -> Result<String, RepoError> {
+        self.save_view(project, expected_etag, None)
+    }
+
+    /// Writes the exported view with an explicit collaboration version vector.
+    ///
+    /// `vv` must not be empty; the stored `project.json` carries it so older
+    /// tools and render requests can see which CRDT state produced the view.
+    pub fn save_with_vv(
+        &mut self,
+        project: &Project,
+        expected_etag: Option<&str>,
+        vv: &str,
+    ) -> Result<String, RepoError> {
+        if vv.trim().is_empty() {
+            return Err(RepoError::EmptyField("vv"));
+        }
+        self.save_view(project, expected_etag, Some(vv))
+    }
+
+    fn save_view(
+        &mut self,
+        project: &Project,
+        expected_etag: Option<&str>,
+        vv: Option<&str>,
+    ) -> Result<String, RepoError> {
         project.validate()?;
         let path = self.project_path();
 
@@ -146,6 +180,9 @@ impl ProjectRepo {
 
         let mut next = project.clone();
         next.rev = base_rev.saturating_add(1);
+        if let Some(vv) = vv {
+            next.vv = vv.to_string();
+        }
         // Serializing a fixed revision guarantees a byte change on every save,
         // even when the caller passes an unchanged project.
         let bytes = serde_json::to_vec(&next)?;
@@ -232,23 +269,24 @@ impl ProjectRepo {
 
     /// Collects deterministic recovery inputs when `project.json` is absent.
     ///
-    /// The highest path is chosen as the snapshot.  Snapshot names carry the
-    /// payload hash and a version-vector hash, not a clock, so ordering is
-    /// deterministic but not necessarily chronological; the replay callback
-    /// must still verify that the snapshot's version vector is usable.
+    /// All snapshots are returned and sorted by path; the replay callback
+    /// selects the reachable one using its own version vector. Snapshot names
+    /// carry hashes, not a clock, so storage must not guess chronology.
     /// Updates are ordered by `(seq, author, path)` and remain opaque CRDT
     /// bytes for the caller to merge.
     pub fn recovery_plan(&self) -> Result<Option<RecoveryPlan>, RepoError> {
-        let snapshot_path = self.list_snapshots()?.into_iter().next_back();
-        let snapshot = match &snapshot_path {
-            Some(path) => Some(self.read(path)?),
-            None => None,
-        };
+        let mut snapshots = Vec::new();
+        for path in self.list_snapshots()? {
+            let payload = self.read(&path)?;
+            snapshots.push(SnapshotCandidate { path, payload });
+        }
+        snapshots.sort_by(|left, right| left.path.cmp(&right.path));
+
         let mut entries = Vec::new();
         for path in self.list_updates()? {
             entries.push((path.clone(), self.read_update(&path)?));
         }
-        if snapshot.is_none() && entries.is_empty() {
+        if snapshots.is_empty() && entries.is_empty() {
             return Ok(None);
         }
         entries.sort_by(|(left_path, left), (right_path, right)| {
@@ -260,8 +298,7 @@ impl ProjectRepo {
         });
         let (update_paths, updates): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         Ok(Some(RecoveryPlan {
-            snapshot_path,
-            snapshot,
+            snapshots,
             update_paths,
             updates,
         }))
@@ -270,10 +307,11 @@ impl ProjectRepo {
     /// Opens `project.json`, or rebuilds the exported view from a recovery
     /// plan via `replay` when the view is missing.
     ///
-    /// The callback receives the latest snapshot bytes plus every update
-    /// segment; it is responsible for Loro deserialization / merging and for
-    /// setting the exported view's `rev`.  The rebuilt view is validated but
-    /// not written back; the caller decides when to export it.
+    /// The callback receives every snapshot candidate plus every update
+    /// segment; it is responsible for selecting a reachable snapshot, Loro
+    /// deserialization / merging, and setting the exported view's `rev`/`vv`.
+    /// The rebuilt view is validated but not written back; the caller decides
+    /// when to export it.
     pub fn open_with_recovery<F>(&self, replay: F) -> Result<Option<LoadedProject>, RepoError>
     where
         F: FnOnce(&RecoveryPlan) -> Result<Project, RepoError>,
@@ -587,8 +625,9 @@ mod tests {
             .unwrap();
 
         let plan = repo.recovery_plan().unwrap().expect("plan");
-        assert_eq!(plan.snapshot_path.as_deref(), Some(snapshot.as_str()));
-        assert_eq!(plan.snapshot.as_deref(), Some(&b"snap"[..]));
+        assert_eq!(plan.snapshots.len(), 1);
+        assert_eq!(plan.snapshots[0].path, snapshot);
+        assert_eq!(plan.snapshots[0].payload, b"snap");
         assert_eq!(plan.update_paths, vec![first, second]);
         assert_eq!(plan.updates[0].header.seq, 1);
         assert_eq!(plan.updates[1].header.seq, 2);
@@ -612,7 +651,7 @@ mod tests {
         let recovered = repo
             .open_with_recovery(|plan| {
                 calls += 1;
-                assert_eq!(plan.snapshot.as_deref(), Some(&b"snap"[..]));
+                assert_eq!(plan.snapshots[0].payload, b"snap");
                 Ok(Project::demo())
             })
             .unwrap()
@@ -631,6 +670,38 @@ mod tests {
             .expect("stored project");
         assert_eq!(calls, 1);
         assert_eq!(loaded.project.rev, 1);
+    }
+
+    #[test]
+    fn exported_view_carries_explicit_vv() {
+        let mut repo = repo("projects/p10");
+        repo.save_with_vv(&Project::demo(), None, "AAEC").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&repo.read(&repo.project_path()).unwrap()).unwrap();
+        assert_eq!(value["vv"], "AAEC");
+        let loaded = repo.load().unwrap().expect("project");
+        assert_eq!(loaded.project.vv, "AAEC");
+        assert!(matches!(
+            repo.save_with_vv(&Project::demo(), Some(&loaded.etag), " "),
+            Err(RepoError::EmptyField("vv"))
+        ));
+    }
+
+    #[test]
+    fn recovery_plan_returns_all_snapshots_sorted() {
+        let mut repo = repo("projects/p11");
+        let first = repo.save_snapshot("vv-1", b"one").unwrap();
+        let second = repo.save_snapshot("vv-2", b"two").unwrap();
+        let mut expected = vec![(first, b"one".to_vec()), (second, b"two".to_vec())];
+        expected.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let plan = repo.recovery_plan().unwrap().expect("plan");
+        let actual: Vec<(String, Vec<u8>)> = plan
+            .snapshots
+            .iter()
+            .map(|snapshot| (snapshot.path.clone(), snapshot.payload.clone()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
