@@ -14,14 +14,18 @@ use daw_model::{AssetKind, AssetRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod autosave;
 pub mod oplog;
 pub mod repo;
+pub mod webdav;
 
+pub use autosave::{AutoSave, FlushReason};
 pub use oplog::{OpLog, OpLogEntry, MAX_UPDATE_BYTES};
 pub use repo::{
     decode_update_segment, encode_update_segment, DecodedUpdate, LoadedProject, ProjectRepo,
-    RepoError, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR, UPDATES_DIR,
+    RecoveryPlan, RepoError, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR, UPDATES_DIR,
 };
+pub use webdav::{DavRequest, DavResponse, DavTransport, WebDavStorage};
 
 /// Storage failures shared by WebDAV and the local cache.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -178,6 +182,25 @@ impl WebDavPath {
     }
 }
 
+/// Optional metadata carried by an update segment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateMeta {
+    /// Content-addressed parent segment hashes.
+    pub parents: Vec<String>,
+    /// RFC 3339 creation time; may be empty when the caller has no clock.
+    pub created_at: String,
+}
+
+impl UpdateMeta {
+    #[must_use]
+    pub fn new(parents: Vec<String>, created_at: &str) -> Self {
+        Self {
+            parents,
+            created_at: created_at.to_string(),
+        }
+    }
+}
+
 /// Header stored at the front of an immutable CRDT update segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSegmentHeader {
@@ -199,6 +222,19 @@ pub struct UpdateSegmentHeader {
 impl UpdateSegmentHeader {
     #[must_use]
     pub fn new(doc_id: &str, author: &str, seq: u64, vv: &str, payload: &[u8]) -> Self {
+        Self::new_with_meta(doc_id, author, seq, vv, payload, &UpdateMeta::default())
+    }
+
+    /// New header with explicit parents and creation time.
+    #[must_use]
+    pub fn new_with_meta(
+        doc_id: &str,
+        author: &str,
+        seq: u64,
+        vv: &str,
+        payload: &[u8],
+        meta: &UpdateMeta,
+    ) -> Self {
         let digest = Sha256::digest(payload);
         Self {
             format: "dawol.crdt.update".to_string(),
@@ -207,8 +243,8 @@ impl UpdateSegmentHeader {
             author: author.to_string(),
             seq,
             vv: vv.to_string(),
-            parents: Vec::new(),
-            created_at: String::new(),
+            parents: meta.parents.clone(),
+            created_at: meta.created_at.clone(),
             payload_sha256: hex::encode(digest),
         }
     }

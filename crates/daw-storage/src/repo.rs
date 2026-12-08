@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::oplog::MAX_UPDATE_BYTES;
-use crate::{etag_for, segment_name, StorageError, StorageProvider, UpdateSegmentHeader};
+use crate::{
+    etag_for, segment_name, StorageError, StorageProvider, UpdateMeta, UpdateSegmentHeader,
+};
 
 /// Exported view name at the project root.
 pub const PROJECT_FILE: &str = "project.json";
@@ -39,6 +41,8 @@ pub enum RepoError {
     EmptyField(&'static str),
     #[error("project.json is too large: {0} bytes (limit {MAX_PROJECT_BYTES})")]
     ProjectTooLarge(usize),
+    #[error("update seq must be at least 1")]
+    SeqOutOfRange,
     #[error("update payload is empty or exceeds {MAX_UPDATE_BYTES} bytes")]
     UpdateSize,
     #[error("malformed update segment: {0}")]
@@ -52,6 +56,15 @@ pub enum RepoError {
 pub struct LoadedProject {
     pub project: Project,
     pub etag: String,
+}
+
+/// Inputs for rebuilding an exported view when `project.json` is missing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryPlan {
+    pub snapshot_path: Option<String>,
+    pub snapshot: Option<Vec<u8>>,
+    pub update_paths: Vec<String>,
+    pub updates: Vec<DecodedUpdate>,
 }
 
 /// Mutable state shared by open/save and segment upload.
@@ -157,15 +170,32 @@ impl ProjectRepo {
         vv: &str,
         payload: &[u8],
     ) -> Result<String, RepoError> {
+        self.append_update_with_meta(doc_id, author, seq, vv, payload, &UpdateMeta::default())
+    }
+
+    /// Stores an immutable update segment carrying CRDT parents and creation
+    /// time.  The payload remains opaque; Loro integration supplies it.
+    pub fn append_update_with_meta(
+        &mut self,
+        doc_id: &str,
+        author: &str,
+        seq: u64,
+        vv: &str,
+        payload: &[u8],
+        meta: &UpdateMeta,
+    ) -> Result<String, RepoError> {
         for (value, field) in [(doc_id, "docId"), (author, "author"), (vv, "vv")] {
             if value.trim().is_empty() {
                 return Err(RepoError::EmptyField(field));
             }
         }
+        if seq == 0 {
+            return Err(RepoError::SeqOutOfRange);
+        }
         if payload.is_empty() || payload.len() > MAX_UPDATE_BYTES {
             return Err(RepoError::UpdateSize);
         }
-        let header = UpdateSegmentHeader::new(doc_id, author, seq, vv, payload);
+        let header = UpdateSegmentHeader::new_with_meta(doc_id, author, seq, vv, payload, meta);
         let encoded = encode_update_segment(&header, payload)?;
         let relative = segment_name(payload);
         let path = self.join(&relative);
@@ -198,6 +228,72 @@ impl ProjectRepo {
     /// Lists stored snapshots (full paths, sorted).
     pub fn list_snapshots(&self) -> Result<Vec<String>, RepoError> {
         Ok(self.storage.list(&self.join(SNAPSHOTS_DIR))?)
+    }
+
+    /// Collects deterministic recovery inputs when `project.json` is absent.
+    ///
+    /// The highest path is chosen as the snapshot.  Snapshot names carry the
+    /// payload hash and a version-vector hash, not a clock, so ordering is
+    /// deterministic but not necessarily chronological; the replay callback
+    /// must still verify that the snapshot's version vector is usable.
+    /// Updates are ordered by `(seq, author, path)` and remain opaque CRDT
+    /// bytes for the caller to merge.
+    pub fn recovery_plan(&self) -> Result<Option<RecoveryPlan>, RepoError> {
+        let snapshot_path = self.list_snapshots()?.into_iter().next_back();
+        let snapshot = match &snapshot_path {
+            Some(path) => Some(self.read(path)?),
+            None => None,
+        };
+        let mut entries = Vec::new();
+        for path in self.list_updates()? {
+            entries.push((path.clone(), self.read_update(&path)?));
+        }
+        if snapshot.is_none() && entries.is_empty() {
+            return Ok(None);
+        }
+        entries.sort_by(|(left_path, left), (right_path, right)| {
+            left.header
+                .seq
+                .cmp(&right.header.seq)
+                .then_with(|| left.header.author.cmp(&right.header.author))
+                .then_with(|| left_path.cmp(right_path))
+        });
+        let (update_paths, updates): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        Ok(Some(RecoveryPlan {
+            snapshot_path,
+            snapshot,
+            update_paths,
+            updates,
+        }))
+    }
+
+    /// Opens `project.json`, or rebuilds the exported view from a recovery
+    /// plan via `replay` when the view is missing.
+    ///
+    /// The callback receives the latest snapshot bytes plus every update
+    /// segment; it is responsible for Loro deserialization / merging and for
+    /// setting the exported view's `rev`.  The rebuilt view is validated but
+    /// not written back; the caller decides when to export it.
+    pub fn open_with_recovery<F>(&self, replay: F) -> Result<Option<LoadedProject>, RepoError>
+    where
+        F: FnOnce(&RecoveryPlan) -> Result<Project, RepoError>,
+    {
+        if let Some(loaded) = self.load()? {
+            return Ok(Some(loaded));
+        }
+        let Some(plan) = self.recovery_plan()? else {
+            return Ok(None);
+        };
+        let project = replay(&plan)?;
+        project.validate()?;
+        let bytes = serde_json::to_vec(&project)?;
+        if bytes.len() > MAX_PROJECT_BYTES {
+            return Err(RepoError::ProjectTooLarge(bytes.len()));
+        }
+        Ok(Some(LoadedProject {
+            project,
+            etag: etag_for(&bytes),
+        }))
     }
 
     /// Reads any stored object by full path.
@@ -453,6 +549,88 @@ mod tests {
         ));
         let merged = b.save(&Project::demo(), Some(&win)).unwrap();
         assert_ne!(win, merged);
+    }
+
+    #[test]
+    fn updates_carry_parents_and_created_at() {
+        let mut repo = repo("projects/p7");
+        let parents = vec!["sha256:parent".to_string()];
+        let path = repo
+            .append_update_with_meta(
+                "prj_1",
+                "c1",
+                3,
+                "vv",
+                b"payload",
+                &UpdateMeta::new(parents.clone(), "2026-12-08T00:00:00Z"),
+            )
+            .unwrap();
+        let decoded = repo.read_update(&path).unwrap();
+        assert_eq!(decoded.header.seq, 3);
+        assert_eq!(decoded.header.parents, parents);
+        assert_eq!(decoded.header.created_at, "2026-12-08T00:00:00Z");
+        assert!(matches!(
+            repo.append_update("prj_1", "c1", 0, "vv", b"zero"),
+            Err(RepoError::SeqOutOfRange)
+        ));
+    }
+
+    #[test]
+    fn recovery_plan_collects_snapshot_and_sorted_updates() {
+        let mut repo = repo("projects/p8");
+        let snapshot = repo.save_snapshot("vv-base", b"snap").unwrap();
+        let second = repo
+            .append_update("prj_1", "c2", 2, "vv2", b"second")
+            .unwrap();
+        let first = repo
+            .append_update("prj_1", "c1", 1, "vv1", b"first")
+            .unwrap();
+
+        let plan = repo.recovery_plan().unwrap().expect("plan");
+        assert_eq!(plan.snapshot_path.as_deref(), Some(snapshot.as_str()));
+        assert_eq!(plan.snapshot.as_deref(), Some(&b"snap"[..]));
+        assert_eq!(plan.update_paths, vec![first, second]);
+        assert_eq!(plan.updates[0].header.seq, 1);
+        assert_eq!(plan.updates[1].header.seq, 2);
+    }
+
+    #[test]
+    fn open_with_recovery_rebuilds_only_when_view_missing() {
+        let mut repo = repo("projects/p9");
+        let mut replayed = false;
+        let empty = repo
+            .open_with_recovery(|_| {
+                replayed = true;
+                Ok(Project::demo())
+            })
+            .unwrap();
+        assert!(empty.is_none());
+        assert!(!replayed);
+
+        repo.save_snapshot("vv-base", b"snap").unwrap();
+        let mut calls = 0;
+        let recovered = repo
+            .open_with_recovery(|plan| {
+                calls += 1;
+                assert_eq!(plan.snapshot.as_deref(), Some(&b"snap"[..]));
+                Ok(Project::demo())
+            })
+            .unwrap()
+            .expect("recovered project");
+        assert_eq!(calls, 1);
+        assert_eq!(recovered.project.id, "prj_demo");
+        assert!(recovered.etag.starts_with("\"sha256:"));
+
+        repo.save(&Project::demo(), None).unwrap();
+        let loaded = repo
+            .open_with_recovery(|_| {
+                calls += 1;
+                Ok(Project::demo())
+            })
+            .unwrap()
+            .expect("stored project");
+        assert_eq!(calls, 1);
+        assert_eq!(loaded.project.rev, 1);
     }
 
     #[test]
