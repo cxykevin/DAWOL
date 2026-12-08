@@ -141,7 +141,7 @@ mod tests {
         let cycle = detect_subproject_cycle(&[edge("A", "B"), edge("B", "C"), edge("C", "A")])
             .expect("cycle");
         assert_eq!(cycle.first(), cycle.last());
-        assert!(cycle.contains(&"B".to_string()));
+        assert!(cycle.iter().any(|id| id == "B"));
     }
 
     #[test]
