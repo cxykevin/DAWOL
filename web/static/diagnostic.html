@@ -18,11 +18,18 @@
     <p>此页面不加载 wasm，只检查浏览器能力。请把结果连同浏览器/OS 版本一起反馈。</p>
     <table id="checks"><thead><tr><th>能力</th><th>状态</th><th>说明</th></tr></thead><tbody></tbody></table>
     <p id="summary"></p>
+    <p id="env" style="color:#9a9a9a"></p>
     <script>
       const rows = [];
       const add = (name, ok, detail, required = true) => rows.push({ name, ok, detail, required });
       const safe = (fn) => { try { return fn(); } catch (e) { return e; } };
+      const secure = window.isSecureContext === true;
+      const needsSecure = new Set([
+        "AudioWorklet", "OPFS", "Web Crypto", "Web Locks",
+        "crossOriginIsolated", "SharedArrayBuffer", "WebGPU",
+      ]);
 
+      add("Secure Context", secure, "HTTPS 或 localhost；AudioWorklet/OPFS/Web Crypto 依赖", true);
       add("WebAssembly", typeof WebAssembly === "object", "硬底线");
       add("WebGL2", !!document.createElement("canvas").getContext("webgl2"), "硬底线；缺失时 Canvas2D 兜底");
       add("Canvas2D", !!document.createElement("canvas").getContext("2d"), "兜底");
