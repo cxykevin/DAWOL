@@ -50,16 +50,26 @@
       const tbody = document.querySelector("#checks tbody");
       let hardMissing = 0;
       for (const row of rows) {
-        const tr = document.createElement("tr");
-        const cls = row.ok ? "ok" : row.required ? "bad" : "warn";
-        if (!row.ok && row.required) hardMissing++;
-        tr.innerHTML = `<td>${row.name}</td><td class="${cls}">${row.ok ? "OK" : row.required ? "MISSING" : "ENHANCE"}</td><td>${row.detail}</td>`;
+        const insecureMissing = !secure && needsSecure.has(row.name) && !row.ok;
+        const status = row.ok ? "OK" : insecureMissing ? "NEEDS HTTPS" : row.required ? "MISSING" : "ENHANCE";
+        const cls = row.ok ? "ok" : (insecureMissing || row.required) ? "bad" : "warn";
+        if (!row.ok && row.required && !insecureMissing) hardMissing++;
+        tr.innerHTML = `<td>${row.name}</td><td class="${cls}">${status}</td><td>${row.detail}</td>`;
         tbody.appendChild(tr);
       }
-      document.querySelector("#summary").textContent = hardMissing
-        ? `缺少 ${hardMissing} 项硬能力，DAWOL 无法进入编辑模式；请升级浏览器。`
-        : "硬能力齐全；增强项缺失会自动降级。";
-      document.querySelector("#summary").className = hardMissing ? "bad" : "ok";
+      const summary = document.querySelector("#summary");
+      if (!secure) {
+        summary.textContent = "当前页面不是安全上下文（HTTP 且非 localhost）。Edge/Chrome 本身没问题；AudioWorklet、OPFS、crypto.subtle 等 API 会被浏览器隐藏。请用 https:// 或 http://localhost / http://127.0.0.1 打开。";
+        summary.className = "bad";
+      } else if (hardMissing) {
+        summary.textContent = `缺少 ${hardMissing} 项硬能力，DAWOL 无法进入编辑模式；请升级浏览器。`;
+        summary.className = "bad";
+      } else {
+        summary.textContent = "硬能力齐全；增强项缺失会自动降级。";
+        summary.className = "ok";
+      }
+      document.querySelector("#env").textContent =
+        `secureContext: ${secure} · ${navigator.userAgent}`;
     </script>
   </body>
 </html>
