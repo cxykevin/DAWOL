@@ -14,6 +14,15 @@ use daw_model::{AssetKind, AssetRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod oplog;
+pub mod repo;
+
+pub use oplog::{OpLog, OpLogEntry, MAX_UPDATE_BYTES};
+pub use repo::{
+    decode_update_segment, encode_update_segment, DecodedUpdate, LoadedProject, ProjectRepo,
+    RepoError, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR, UPDATES_DIR,
+};
+
 /// Storage failures shared by WebDAV and the local cache.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum StorageError {
@@ -42,6 +51,19 @@ pub trait StorageProvider {
         bytes: &[u8],
         if_match: Option<&str>,
     ) -> Result<String, StorageError>;
+
+    /// Writes an immutable object if the path is free. Replaying identical
+    /// bytes is a successful no-op; different bytes are a precondition error.
+    /// WebDAV adapters should send `If-None-Match: *` and treat 412 as success
+    /// only after verifying the existing bytes.
+    fn put_if_absent(&mut self, path: &str, bytes: &[u8]) -> Result<String, StorageError> {
+        match self.get(path)? {
+            Some(existing) if existing == bytes => Ok(etag_for(bytes)),
+            Some(_) => Err(StorageError::PreconditionFailed),
+            None => self.put(path, bytes, None),
+        }
+    }
+
     fn list(&self, path: &str) -> Result<Vec<String>, StorageError>;
     fn delete(&mut self, path: &str) -> Result<(), StorageError>;
 }
