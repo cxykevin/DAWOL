@@ -153,6 +153,12 @@ impl Rect {
         )
     }
 
+    /// Center point of the rectangle.
+    #[must_use]
+    pub fn center(self) -> Point {
+        Point::new(self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
     /// Shrinks (positive delta) or grows (negative delta) every edge by `d`.
     #[must_use]
     pub fn inset(self, d: f32) -> Self {

@@ -23,8 +23,14 @@
 
 pub mod input;
 pub mod paint;
+pub mod shell;
 pub mod ui;
 
 pub use input::{InputEvent, KeyModifiers, PointerButton};
 pub use paint::{Color, PaintCmd, PaintList, Point, Rect};
+pub use shell::{
+    paint_shell, ClipRow, DialogKind, FocusTarget, ShellAction, ShellEffect, ShellHit, ShellLayout,
+    ShellState, TimelineScale, TrackRow, TransportButton, TransportState, SHORTCUTS, STATUS_HEIGHT,
+    TRACK_HEADER_WIDTH, TRACK_ROW_HEIGHT, TRANSPORT_HEIGHT,
+};
 pub use ui::{FocusRing, Node, NodeId, Ui};

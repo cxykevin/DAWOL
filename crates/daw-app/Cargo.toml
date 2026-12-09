@@ -24,3 +24,4 @@ daw-render = { path = "../daw-render" }
 daw-pianoroll = { path = "../daw-pianoroll" }
 daw-collab = { path = "../daw-collab" }
 daw-collab-ui = { path = "../daw-collab-ui" }
+daw-storage = { path = "../daw-storage" }

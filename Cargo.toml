@@ -27,9 +27,13 @@ web-sys = { version = "0.3", features = [
   "HtmlCanvasElement",
   "CanvasRenderingContext2d",
   "Element",
+  "EventTarget",
+  "Event",
   "HtmlElement",
   "DomRect",
   "Performance",
+  "KeyboardEvent",
+  "PointerEvent",
   "console",
   "AudioContext",
   "AudioWorkletNode",
@@ -37,6 +41,8 @@ web-sys = { version = "0.3", features = [
   "ResizeObserverEntry",
   "Storage",
   "StorageManager",
+  "BroadcastChannel",
+  "MessageEvent",
 ] }
 
 [profile.release]

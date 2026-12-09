@@ -62,6 +62,7 @@ dependencies = [
  "daw-model",
  "daw-pianoroll",
  "daw-render",
+ "daw-storage",
  "daw-ui",
  "js-sys",
  "wasm-bindgen",
