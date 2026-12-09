@@ -10,7 +10,7 @@ use daw_model::{Project, ProjectError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::compaction::{CompactionPolicy, CompactionReason, CompactionStatus};
+use crate::compaction::{CompactionLease, CompactionPolicy, CompactionReason, CompactionStatus};
 use crate::oplog::MAX_UPDATE_BYTES;
 use crate::{
     etag_for, segment_name, StorageError, StorageProvider, UpdateMeta, UpdateSegmentHeader,
@@ -22,8 +22,12 @@ pub const PROJECT_FILE: &str = "project.json";
 pub const UPDATES_DIR: &str = ".dawol/collab/updates";
 /// Directory holding snapshot segments.
 pub const SNAPSHOTS_DIR: &str = ".dawol/collab/snapshots";
+/// Directory holding compactor leases.
+pub const LEASES_DIR: &str = ".dawol/collab/leases";
 /// Hard limit for the exported view (design §2).
 pub const MAX_PROJECT_BYTES: usize = 8 << 20;
+/// Lease objects are tiny; reject anything implausible.
+pub const MAX_LEASE_BYTES: usize = 4 << 10;
 
 const MAGIC: &[u8] = b"DAWOLCRDT1\n";
 
@@ -44,6 +48,10 @@ pub enum RepoError {
     ProjectTooLarge(usize),
     #[error("update seq must be at least 1")]
     SeqOutOfRange,
+    #[error("lease token must be at least 1")]
+    LeaseTokenOutOfRange,
+    #[error("lease is too large: {0} bytes (limit {MAX_LEASE_BYTES})")]
+    LeaseTooLarge(usize),
     #[error("update payload is empty or exceeds {MAX_UPDATE_BYTES} bytes")]
     UpdateSize,
     #[error("malformed update segment: {0}")]
@@ -56,6 +64,13 @@ pub enum RepoError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedProject {
     pub project: Project,
+    pub etag: String,
+}
+
+/// A persisted compactor lease plus the ETag for conditional replacement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedCompactionLease {
+    pub lease: CompactionLease,
     pub etag: String,
 }
 
@@ -266,6 +281,88 @@ impl ProjectRepo {
     /// Lists stored snapshots (full paths, sorted).
     pub fn list_snapshots(&self) -> Result<Vec<String>, RepoError> {
         Ok(self.storage.list(&self.join(SNAPSHOTS_DIR))?)
+    }
+
+    fn lease_path(&self, doc_id: &str) -> Result<String, RepoError> {
+        let doc_id = doc_id.trim();
+        if doc_id.is_empty() {
+            return Err(RepoError::EmptyField("docId"));
+        }
+        if doc_id.contains('/')
+            || doc_id.contains('\\')
+            || doc_id.contains("..")
+            || doc_id.ends_with('.')
+            || doc_id.ends_with(' ')
+        {
+            return Err(StorageError::InvalidPath(doc_id.to_string()).into());
+        }
+        Ok(self.join(&format!("{LEASES_DIR}/{doc_id}.json")))
+    }
+
+    /// Reads a persisted compactor lease and its ETag.
+    pub fn load_lease(&self, doc_id: &str) -> Result<Option<LoadedCompactionLease>, RepoError> {
+        let doc_id = doc_id.trim();
+        let path = self.lease_path(doc_id)?;
+        let Some(bytes) = self.storage.get(&path)? else {
+            return Ok(None);
+        };
+        let lease: CompactionLease = serde_json::from_slice(&bytes)?;
+        if lease.doc_id != doc_id {
+            return Err(RepoError::MalformedSegment("lease docId mismatch".into()));
+        }
+        Ok(Some(LoadedCompactionLease {
+            lease,
+            etag: etag_for(&bytes),
+        }))
+    }
+
+    /// Writes a compactor lease with `If-None-Match` / `If-Match` semantics.
+    pub fn save_lease(
+        &mut self,
+        lease: &CompactionLease,
+        expected_etag: Option<&str>,
+    ) -> Result<String, RepoError> {
+        let doc_id = lease.doc_id.trim();
+        let path = self.lease_path(doc_id)?;
+        if lease.owner.trim().is_empty() {
+            return Err(RepoError::EmptyField("owner"));
+        }
+        if lease.token == 0 {
+            return Err(RepoError::LeaseTokenOutOfRange);
+        }
+        if lease.expires_at_ms == 0 {
+            return Err(RepoError::EmptyField("expiresAt"));
+        }
+        let mut stored = lease.clone();
+        stored.doc_id = doc_id.to_string();
+        let bytes = serde_json::to_vec(&stored)?;
+        if bytes.len() > MAX_LEASE_BYTES {
+            return Err(RepoError::LeaseTooLarge(bytes.len()));
+        }
+        let etag = match expected_etag {
+            Some(etag) => self.storage.put(&path, &bytes, Some(etag))?,
+            None => self.storage.put_if_absent(&path, &bytes)?,
+        };
+        Ok(etag)
+    }
+
+    /// Deletes a lease, optionally guarded by the ETag returned by `load_lease`.
+    pub fn delete_lease(
+        &mut self,
+        doc_id: &str,
+        expected_etag: Option<&str>,
+    ) -> Result<(), RepoError> {
+        let path = self.lease_path(doc_id.trim())?;
+        if let Some(expected) = expected_etag {
+            return self
+                .storage
+                .delete_if_match(&path, expected)
+                .map_err(Into::into);
+        }
+        match self.storage.delete(&path) {
+            Ok(()) | Err(StorageError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Counts update segments, encoded update bytes and snapshots.
@@ -758,6 +855,53 @@ mod tests {
             CompactionStatus::default()
         );
         assert!(empty.compaction_due(&policy, 0, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn lease_roundtrip_is_conditional() {
+        let mut repo = repo("projects/lease1");
+        let lease = CompactionLease {
+            doc_id: "doc1".to_string(),
+            owner: "c1".to_string(),
+            token: 1,
+            expires_at_ms: 30_000,
+        };
+        let first = repo.save_lease(&lease, None).unwrap();
+        let loaded = repo.load_lease("doc1").unwrap().expect("lease");
+        assert_eq!(loaded.lease, lease);
+        assert_eq!(loaded.etag, first);
+
+        let mut renewed = lease.clone();
+        renewed.expires_at_ms = 60_000;
+        assert!(matches!(
+            repo.save_lease(&renewed, Some(r#""sha256:nope""#)),
+            Err(RepoError::Storage(StorageError::PreconditionFailed))
+        ));
+        let second = repo.save_lease(&renewed, Some(&first)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            repo.load_lease("doc1")
+                .unwrap()
+                .unwrap()
+                .lease
+                .expires_at_ms,
+            60_000
+        );
+
+        assert!(matches!(
+            repo.delete_lease("doc1", Some(&first)),
+            Err(RepoError::Storage(StorageError::PreconditionFailed))
+        ));
+        repo.delete_lease("doc1", Some(&second)).unwrap();
+        assert!(repo.load_lease("doc1").unwrap().is_none());
+
+        let escaped = CompactionLease {
+            doc_id: "../other".to_string(),
+            owner: "c1".to_string(),
+            token: 2,
+            expires_at_ms: 30_000,
+        };
+        assert!(repo.save_lease(&escaped, None).is_err());
     }
 
     #[test]

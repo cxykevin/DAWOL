@@ -242,6 +242,20 @@ impl StorageProvider for WebDavStorage {
             status => Err(Self::backend("DELETE", path, status)),
         }
     }
+
+    fn delete_if_match(&mut self, path: &str, if_match: &str) -> Result<(), StorageError> {
+        let full = self.full_path(path)?;
+        let request = DavRequest::new("DELETE", full).with_header("If-Match", if_match);
+        let response = self.send(request)?;
+        match response.status {
+            200..=299 | 404 => Ok(()),
+            412 => match self.get(path)? {
+                None => Ok(()),
+                Some(_) => Err(StorageError::PreconditionFailed),
+            },
+            status => Err(Self::backend("DELETE", path, status)),
+        }
+    }
 }
 
 fn extract_hrefs(xml: &str) -> Vec<String> {
@@ -378,6 +392,13 @@ mod tests {
                     Ok(DavResponse::new(207).with_body(body.into_bytes()))
                 }
                 "DELETE" => {
+                    if let Some(expected) = request.header("If-Match") {
+                        match self.files.get(&path) {
+                            Some(existing) if etag_for(existing) == expected => {}
+                            Some(_) => return Ok(DavResponse::new(412)),
+                            None => return Ok(DavResponse::new(404)),
+                        }
+                    }
                     if self.files.remove(&path).is_some() {
                         Ok(DavResponse::new(204))
                     } else {
@@ -465,6 +486,22 @@ mod tests {
         storage.put("projects/p/x", b"one", None).unwrap();
         storage.delete("projects/p/x").unwrap();
         assert_eq!(storage.get("projects/p/x").unwrap(), None);
+    }
+
+    #[test]
+    fn webdav_delete_if_match_rejects_stale_and_is_idempotent() {
+        let (mut storage, _) = storage();
+        let first = storage.put("projects/p/x", b"one", None).unwrap();
+        assert!(matches!(
+            storage.delete_if_match("projects/p/x", "\"sha256:nope\""),
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(storage.get("projects/p/x").unwrap(), Some(b"one".to_vec()));
+
+        storage.delete_if_match("projects/p/x", &first).unwrap();
+        assert_eq!(storage.get("projects/p/x").unwrap(), None);
+        // A repeated release with the old ETag stays a no-op.
+        storage.delete_if_match("projects/p/x", &first).unwrap();
     }
 
     #[test]

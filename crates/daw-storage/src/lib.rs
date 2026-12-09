@@ -26,11 +26,11 @@ pub use compaction::{
     LeaseError, DEFAULT_COMPACTION_INTERVAL_MS, DEFAULT_LEASE_TTL_MS, DEFAULT_MAX_UPDATE_BYTES,
     DEFAULT_MAX_UPDATE_SEGMENTS,
 };
-pub use oplog::{OpLog, OpLogEntry, MAX_UPDATE_BYTES};
+pub use oplog::{MemoryOpLogStore, OpLog, OpLogEntry, OpLogStore, MAX_UPDATE_BYTES};
 pub use repo::{
-    decode_update_segment, encode_update_segment, DecodedUpdate, LoadedProject, ProjectRepo,
-    RecoveryPlan, RepoError, SnapshotCandidate, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR,
-    UPDATES_DIR,
+    decode_update_segment, encode_update_segment, DecodedUpdate, LoadedCompactionLease,
+    LoadedProject, ProjectRepo, RecoveryPlan, RepoError, SnapshotCandidate, LEASES_DIR,
+    MAX_LEASE_BYTES, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR, UPDATES_DIR,
 };
 pub use webdav::{DavRequest, DavResponse, DavTransport, WebDavStorage};
 
@@ -77,6 +77,18 @@ pub trait StorageProvider {
 
     fn list(&self, path: &str) -> Result<Vec<String>, StorageError>;
     fn delete(&mut self, path: &str) -> Result<(), StorageError>;
+
+    /// Deletes a path only when its current ETag matches. A missing path is a
+    /// successful no-op so lease release stays idempotent. Backends with
+    /// native conditional DELETE should override this to avoid a check/delete
+    /// race.
+    fn delete_if_match(&mut self, path: &str, if_match: &str) -> Result<(), StorageError> {
+        match self.get(path)? {
+            None => Ok(()),
+            Some(bytes) if etag_for(&bytes) == if_match => self.delete(path),
+            Some(_) => Err(StorageError::PreconditionFailed),
+        }
+    }
 }
 
 /// Strong ETag from the full content hash.
@@ -143,6 +155,17 @@ impl StorageProvider for MemoryStorage {
             .remove(path)
             .map(|_| ())
             .ok_or_else(|| StorageError::NotFound(path.to_string()))
+    }
+
+    fn delete_if_match(&mut self, path: &str, if_match: &str) -> Result<(), StorageError> {
+        let Some(current) = self.files.get(path) else {
+            return Ok(());
+        };
+        if etag_for(current) != if_match {
+            return Err(StorageError::PreconditionFailed);
+        }
+        self.files.remove(path);
+        Ok(())
     }
 }
 

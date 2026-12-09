@@ -7,7 +7,7 @@
 //! keyed by `(docId, clientId, seq)`, so replaying the same update after a
 //! reconnect or a crash cannot apply it twice.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,60 @@ impl OpLogEntry {
     }
 }
 
+/// Injected persistence for one local op log.
+///
+/// Browser builds implement this over IndexedDB; tests use
+/// `MemoryOpLogStore`.
+pub trait OpLogStore {
+    fn load(&self, doc_id: &str, client_id: &str) -> Result<Option<Vec<u8>>, StorageError>;
+    fn save(&mut self, doc_id: &str, client_id: &str, bytes: &[u8]) -> Result<(), StorageError>;
+    fn remove(&mut self, doc_id: &str, client_id: &str) -> Result<(), StorageError>;
+}
+
+fn check_identity(doc_id: &str, client_id: &str) -> Result<(), StorageError> {
+    if doc_id.trim().is_empty() || client_id.trim().is_empty() {
+        return Err(StorageError::InvalidPath("op log identity is empty".into()));
+    }
+    Ok(())
+}
+
+/// In-memory `OpLogStore` for tests and the local mode.
+#[derive(Debug, Default)]
+pub struct MemoryOpLogStore {
+    entries: BTreeMap<(String, String), Vec<u8>>,
+}
+
+impl MemoryOpLogStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl OpLogStore for MemoryOpLogStore {
+    fn load(&self, doc_id: &str, client_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        check_identity(doc_id, client_id)?;
+        Ok(self
+            .entries
+            .get(&(doc_id.to_string(), client_id.to_string()))
+            .cloned())
+    }
+
+    fn save(&mut self, doc_id: &str, client_id: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        check_identity(doc_id, client_id)?;
+        self.entries
+            .insert((doc_id.to_string(), client_id.to_string()), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove(&mut self, doc_id: &str, client_id: &str) -> Result<(), StorageError> {
+        check_identity(doc_id, client_id)?;
+        self.entries
+            .remove(&(doc_id.to_string(), client_id.to_string()));
+        Ok(())
+    }
+}
+
 /// In-memory pending window with idempotent append and ack.
 #[derive(Debug, Clone, Default)]
 pub struct OpLog {
@@ -146,6 +200,29 @@ impl OpLog {
         }
         Ok(log)
     }
+
+    /// Persists the pending window through an injected store.
+    pub fn persist_to<S: OpLogStore + ?Sized>(
+        &self,
+        store: &mut S,
+        doc_id: &str,
+        client_id: &str,
+    ) -> Result<(), StorageError> {
+        let bytes = self.to_bytes()?;
+        store.save(doc_id, client_id, &bytes)
+    }
+
+    /// Loads a window from an injected store, or starts empty.
+    pub fn load_from<S: OpLogStore + ?Sized>(
+        store: &S,
+        doc_id: &str,
+        client_id: &str,
+    ) -> Result<Self, StorageError> {
+        match store.load(doc_id, client_id)? {
+            Some(bytes) => Self::from_bytes(&bytes),
+            None => Ok(Self::new()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -195,5 +272,37 @@ mod tests {
         assert!(OpLogEntry::new("prj_1", "c1", 0, "vv", b"a".to_vec()).is_err());
         assert!(OpLogEntry::new("prj_1", "c1", 1, "vv", Vec::new()).is_err());
         assert!(OpLogEntry::new("prj_1", "c1", 1, "vv", vec![0; MAX_UPDATE_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn memory_store_round_trips_oplog() {
+        let mut store = MemoryOpLogStore::new();
+        let mut log = OpLog::new();
+        log.append(entry("c1", 1, b"a")).unwrap();
+        log.append(entry("c2", 1, b"b")).unwrap();
+        log.persist_to(&mut store, "prj_1", "local").unwrap();
+
+        let restored = OpLog::load_from(&store, "prj_1", "local").unwrap();
+        assert_eq!(restored.pending(), log.pending());
+
+        log.ack("prj_1", "c1", 1);
+        log.persist_to(&mut store, "prj_1", "local").unwrap();
+        let restored = OpLog::load_from(&store, "prj_1", "local").unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.pending()[0].client_id, "c2");
+
+        store.remove("prj_1", "local").unwrap();
+        assert!(OpLog::load_from(&store, "prj_1", "local")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn store_rejects_empty_identity() {
+        let mut store = MemoryOpLogStore::new();
+        assert!(store.save("", "c", b"x").is_err());
+        assert!(store.save("d", " ", b"x").is_err());
+        assert!(store.load("", "c").is_err());
+        assert!(store.remove("d", "").is_err());
     }
 }

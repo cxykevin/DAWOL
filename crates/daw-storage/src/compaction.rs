@@ -3,10 +3,12 @@
 //! Compaction policy and compactor lease state.
 //!
 //! The policy is pure logic: callers pass update counts, bytes and logical
-//! time.  The lease manager is likewise in-memory only; Web Locks / relay
-//! persistence belong to the browser or `dawd` boundary.
+//! time.  The lease manager is in-memory; `ProjectRepo::{load,save,delete}_lease`
+//! persists the same record under `.dawol/collab/leases/` with ETag guards.
 
 use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 /// Compaction threshold: maximum update segments.
 pub const DEFAULT_MAX_UPDATE_SEGMENTS: usize = 200;
@@ -110,11 +112,13 @@ impl CompactionPolicy {
 }
 
 /// A compactor lease held by one owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionLease {
+    #[serde(rename = "docId")]
     pub doc_id: String,
     pub owner: String,
     pub token: u64,
+    #[serde(rename = "expiresAt")]
     pub expires_at_ms: u64,
 }
 
