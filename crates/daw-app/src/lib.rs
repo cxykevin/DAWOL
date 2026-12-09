@@ -257,6 +257,9 @@ impl App {
     }
 
     fn paint_presence(&self, list: &mut PaintList) {
+        if self.shell.dialog.is_some() {
+            return;
+        }
         let now = now_ms() as u64;
         let view = self.collab.borrow();
         let layout = self.shell.layout;
