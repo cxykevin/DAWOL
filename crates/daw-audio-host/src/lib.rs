@@ -8,6 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod render;
+
+pub use render::{
+    render_project, AudioRender, RenderError, RenderOptions, RenderRange, CHANNELS,
+    DEFAULT_MAX_SECONDS, DEFAULT_SAMPLE_RATE,
+};
+
 use std::collections::VecDeque;
 
 use daw_dsp::{NoteOff, NoteOn};

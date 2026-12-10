@@ -57,6 +57,7 @@ name = "daw-app"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
+ "daw-audio-host",
  "daw-collab",
  "daw-collab-ui",
  "daw-model",
@@ -76,6 +77,7 @@ name = "daw-audio-host"
 version = "0.1.0"
 dependencies = [
  "daw-dsp",
+ "daw-model",
  "thiserror",
 ]
 

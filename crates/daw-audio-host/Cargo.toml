@@ -12,4 +12,5 @@ publish = false
 
 [dependencies]
 daw-dsp = { path = "../daw-dsp" }
+daw-model = { path = "../daw-model" }
 thiserror.workspace = true

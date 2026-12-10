@@ -19,10 +19,12 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
-    BroadcastChannel, CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlElement,
-    HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, WheelEvent,
+    AudioBufferSourceNode, AudioContext, AudioContextState, BroadcastChannel,
+    CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlElement, HtmlInputElement,
+    KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, WheelEvent,
 };
 
+use daw_audio_host::{render_project, RenderOptions, RenderRange};
 use daw_collab::{CollabDoc, NoteOp};
 use daw_collab_ui::{CollabView, ConnectionState, PeerColor, PeerPresence, Selection};
 use daw_model::{Note, Project, PPQ};
@@ -150,6 +152,10 @@ struct App {
     text_editor: Option<HtmlElement>,
     text_note_id: Option<String>,
     wheel_accum: f64,
+    audio_context: Option<AudioContext>,
+    audio_source: Option<AudioBufferSourceNode>,
+    audio_end_tick: Option<u64>,
+    audio_unavailable: bool,
     key_cb: Option<Closure<dyn FnMut(KeyboardEvent)>>,
     pointer_down_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
     pointer_move_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
@@ -261,6 +267,10 @@ impl App {
             text_editor: None,
             text_note_id: None,
             wheel_accum: 0.0,
+            audio_context: None,
+            audio_source: None,
+            audio_end_tick: None,
+            audio_unavailable: false,
             key_cb: None,
             pointer_down_cb: None,
             pointer_move_cb: None,
@@ -469,7 +479,8 @@ impl App {
         let now = now_ms();
         let elapsed = ((now - self.last_tick_ms) / 1000.0) as f32;
         self.last_tick_ms = now;
-        self.shell.transport.advance(elapsed, PPQ);
+        self.advance_transport(elapsed);
+        self.sync_audio();
         self.apply_remote_ops();
         let now_u64 = now as u64;
         self.collab.borrow_mut().prune_expired(now_u64);
@@ -655,8 +666,14 @@ impl App {
         if self.handle_piano_key(key, modifiers) {
             return;
         }
+        let before = self.shell.transport.position_ticks;
         let effect = self.shell.handle_key(key, modifiers);
         self.handle_effect(effect);
+        if self.shell.transport.position_ticks != before && self.audio_source.is_some() {
+            self.restart_audio_if_playing();
+        } else {
+            self.sync_audio();
+        }
         if let Err(error) = self.render() {
             web_sys::console::error_1(&error);
         }
@@ -997,8 +1014,16 @@ impl App {
                 }
             }
         }
+        let timeline = self.shell.hit(pos) == Some(ShellHit::Timeline);
+        let before = self.shell.transport.position_ticks;
         let effect = self.shell.pointer_down(pos);
         self.handle_effect(effect);
+        if timeline && self.audio_source.is_some() && self.shell.transport.position_ticks != before
+        {
+            self.restart_audio_if_playing();
+        } else {
+            self.sync_audio();
+        }
         self.render_now();
     }
 
@@ -1296,6 +1321,164 @@ impl App {
             self.shell
                 .set_status(format!("音高滚动至 {}", self.piano_roll.pitch_top));
             self.render_now();
+        }
+    }
+
+    fn audio_note_count(&self) -> usize {
+        self.project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .map(|clip| clip.notes.len())
+            .sum()
+    }
+
+    /// Advances the UI playhead with the project's tempo map so it follows the
+    /// pre-rendered audio instead of the shell's single constant BPM.
+    fn advance_transport(&mut self, seconds: f32) {
+        if !self.shell.transport.playing || !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let sample_rate = f64::from(daw_audio_host::DEFAULT_SAMPLE_RATE);
+        let start = self.shell.transport.position_ticks;
+        let frames = self
+            .project
+            .tempo
+            .tick_to_frame(start, daw_audio_host::DEFAULT_SAMPLE_RATE)
+            .saturating_add((f64::from(seconds) * sample_rate).round() as u64);
+        self.shell.transport.position_ticks = self
+            .project
+            .tempo
+            .frame_to_tick(frames, daw_audio_host::DEFAULT_SAMPLE_RATE);
+    }
+
+    fn sync_audio(&mut self) {
+        if !self.shell.transport.playing {
+            self.stop_audio();
+            return;
+        }
+        if self.audio_unavailable {
+            return;
+        }
+        if self.audio_source.is_none() {
+            if let Err(error) = self.start_audio() {
+                self.audio_unavailable = true;
+                self.shell
+                    .set_status(format!("音频不可用：{error:?}；仅视觉走带"));
+            }
+        }
+        if let Some(end) = self.audio_end_tick {
+            if self.shell.transport.position_ticks >= end {
+                self.stop_audio();
+                self.shell.transport.playing = false;
+                self.shell.set_status("播放结束");
+            }
+        }
+    }
+
+    fn start_audio(&mut self) -> Result<(), JsValue> {
+        if self.audio_source.is_some() {
+            return Ok(());
+        }
+        let Some(project_range) = RenderRange::whole_project(&self.project) else {
+            self.shell.transport.playing = false;
+            self.shell.set_status("工程没有可播放的片段");
+            return Ok(());
+        };
+        let start = self.shell.transport.position_ticks;
+        if start >= project_range.end_tick {
+            self.shell.transport.playing = false;
+            self.shell.set_status("播放头已在工程末尾");
+            return Ok(());
+        }
+        let sample_rate = daw_audio_host::DEFAULT_SAMPLE_RATE;
+        let max_tick = self.project.tempo.frame_to_tick(
+            self.project
+                .tempo
+                .tick_to_frame(start, sample_rate)
+                .saturating_add((30.0 * f64::from(sample_rate)).round().max(0.0) as u64),
+            sample_rate,
+        );
+        let end = project_range.end_tick.min(max_tick).max(start + 1);
+        let Some(range) = RenderRange::new(start, end) else {
+            self.shell.transport.playing = false;
+            return Ok(());
+        };
+        let rendered =
+            match render_project(&self.project, range, RenderOptions::new(sample_rate, 30.0)) {
+                Ok(rendered) => rendered,
+                Err(error) => {
+                    self.shell.set_status(format!("音频渲染失败：{error}"));
+                    self.shell.transport.playing = false;
+                    return Ok(());
+                }
+            };
+        if rendered.is_silent() {
+            self.shell.transport.playing = false;
+            self.shell.set_status("没有可播放的音符");
+            return Ok(());
+        }
+        if self
+            .audio_context
+            .as_ref()
+            .is_some_and(|context| context.state() == AudioContextState::Closed)
+        {
+            self.audio_context = None;
+        }
+        if self.audio_context.is_none() {
+            self.audio_context = Some(AudioContext::new()?);
+        }
+        let Some(context) = self.audio_context.as_ref() else {
+            return Ok(());
+        };
+        if context.state() == AudioContextState::Suspended {
+            let _ = context.resume();
+        }
+        let frames = u32::try_from(rendered.frames()).unwrap_or(0);
+        if frames == 0 {
+            self.shell.transport.playing = false;
+            return Ok(());
+        }
+        let buffer = context.create_buffer(2, frames, sample_rate as f32)?;
+        let mut left = Vec::with_capacity(rendered.frames());
+        let mut right = Vec::with_capacity(rendered.frames());
+        for frame in rendered.samples.chunks_exact(2) {
+            left.push(frame[0]);
+            right.push(frame[1]);
+        }
+        buffer.copy_to_channel(&left, 0)?;
+        buffer.copy_to_channel(&right, 1)?;
+        let source = context.create_buffer_source()?;
+        source.set_buffer(Some(&buffer));
+        source.connect_with_audio_node(&context.destination())?;
+        source.start()?;
+        self.audio_source = Some(source);
+        self.audio_end_tick = Some(end);
+        self.audio_unavailable = false;
+        let suffix = if end < project_range.end_tick {
+            "（30 秒试听上限）"
+        } else {
+            ""
+        };
+        self.shell.set_status(format!(
+            "音频播放 · {} 音符{suffix}",
+            self.audio_note_count()
+        ));
+        Ok(())
+    }
+
+    #[allow(deprecated)]
+    fn stop_audio(&mut self) {
+        if let Some(source) = self.audio_source.take() {
+            let _ = source.stop_with_when(0.0);
+        }
+        self.audio_end_tick = None;
+    }
+
+    fn restart_audio_if_playing(&mut self) {
+        if self.audio_source.is_some() {
+            self.stop_audio();
+            self.sync_audio();
         }
     }
 
