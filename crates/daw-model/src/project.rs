@@ -22,6 +22,15 @@ pub struct Note {
     pub tick: u64,
     pub dur: u64,
     pub velocity: u8,
+    /// Optional lyric syllable for vocal tracks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lyric: String,
+    /// Optional phoneme sequence for singing synthesis.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phoneme: String,
+    /// Optional performance technique/ornament marker.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub technique: String,
 }
 
 impl Note {
@@ -34,7 +43,30 @@ impl Note {
             tick,
             dur,
             velocity,
+            lyric: String::new(),
+            phoneme: String::new(),
+            technique: String::new(),
         }
+    }
+
+    /// Attaches lyric/phoneme/technique text in one step.
+    #[must_use]
+    pub fn with_text(
+        mut self,
+        lyric: impl Into<String>,
+        phoneme: impl Into<String>,
+        technique: impl Into<String>,
+    ) -> Self {
+        self.lyric = lyric.into();
+        self.phoneme = phoneme.into();
+        self.technique = technique.into();
+        self
+    }
+
+    /// True when any vocal/performance text is present.
+    #[must_use]
+    pub fn has_text(&self) -> bool {
+        !self.lyric.is_empty() || !self.phoneme.is_empty() || !self.technique.is_empty()
     }
 }
 

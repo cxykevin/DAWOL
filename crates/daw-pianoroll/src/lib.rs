@@ -17,6 +17,9 @@
 //!     tick: 0,
 //!     dur: 480,
 //!     velocity: 100,
+//!     lyric: String::new(),
+//!     phoneme: String::new(),
+//!     technique: String::new(),
 //! }];
 //! let index = NoteIndex::build(&notes);
 //! assert_eq!(index.query(60, 60, 0, 120), vec![0]);
@@ -32,7 +35,7 @@ pub mod midi;
 pub mod viewport;
 
 pub use editor::{
-    Change, DragKind, NoteHit, PianoRoll, SnapConfig, SnapGrid, DEFAULT_PITCH_TOP,
+    Change, DragKind, NoteHit, PianoRoll, SnapConfig, SnapGrid, Tool, DEFAULT_PITCH_TOP,
     DEFAULT_ROW_HEIGHT, DEFAULT_VELOCITY, MAX_TICK,
 };
 pub use index::NoteIndex;

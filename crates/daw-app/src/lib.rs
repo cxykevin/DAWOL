@@ -15,17 +15,18 @@ mod storage;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
-    BroadcastChannel, CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, KeyboardEvent,
-    MessageEvent, PointerEvent,
+    BroadcastChannel, CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlElement,
+    HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, WheelEvent,
 };
 
 use daw_collab::{CollabDoc, NoteOp};
 use daw_collab_ui::{CollabView, ConnectionState, PeerColor, PeerPresence, Selection};
 use daw_model::{Note, Project, PPQ};
-use daw_pianoroll::{PianoRoll, Viewport as RollViewport};
+use daw_pianoroll::{PianoRoll, Tool, Viewport as RollViewport};
 use daw_storage::ProjectRepo;
 use daw_ui::{
     paint_shell, ClipRow, Color, KeyModifiers, PaintCmd, PaintList, Point, Rect, ShellEffect,
@@ -91,7 +92,39 @@ struct RemoteOp {
     op: NoteOp,
 }
 
-type RemoteQueue = Rc<RefCell<Vec<RemoteOp>>>;
+#[derive(Debug)]
+enum RemoteMessage {
+    Op(RemoteOp),
+    SyncRequest {
+        client_id: String,
+        clip_id: String,
+    },
+    SyncState {
+        client_id: String,
+        clip_id: String,
+        doc: CollabDoc,
+    },
+}
+
+type RemoteQueue = Rc<RefCell<Vec<RemoteMessage>>>;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SyncRequestMessage {
+    kind: String,
+    client_id: String,
+    clip_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SyncStateMessage {
+    kind: String,
+    client_id: String,
+    clip_id: String,
+    doc: CollabDoc,
+}
+
+const SYNC_REQUEST_KIND: &str = "sync-request";
+const SYNC_STATE_KIND: &str = "sync-state";
 
 struct App {
     window: web_sys::Window,
@@ -114,10 +147,16 @@ struct App {
     collab_doc: CollabDoc,
     collab_clip: Option<String>,
     pending_remote_ops: RemoteQueue,
+    text_editor: Option<HtmlElement>,
+    text_note_id: Option<String>,
+    wheel_accum: f64,
     key_cb: Option<Closure<dyn FnMut(KeyboardEvent)>>,
     pointer_down_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
     pointer_move_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
     pointer_up_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
+    wheel_cb: Option<Closure<dyn FnMut(WheelEvent)>>,
+    dblclick_cb: Option<Closure<dyn FnMut(MouseEvent)>>,
+    text_click_cb: Option<Closure<dyn FnMut(Event)>>,
     resize_cb: Option<Closure<dyn FnMut()>>,
     tick_cb: Option<Closure<dyn FnMut()>>,
     #[allow(dead_code)]
@@ -151,14 +190,25 @@ impl App {
                 let Some(text) = event.data().as_string() else {
                     return;
                 };
-                if text.starts_with('[') {
+                if text.starts_with('{') {
+                    if let Some(message) = parse_sync_message(&text) {
+                        let from_self = match &message {
+                            RemoteMessage::SyncRequest { client_id, .. }
+                            | RemoteMessage::SyncState { client_id, .. } => client_id == &local,
+                            RemoteMessage::Op(..) => false,
+                        };
+                        if !from_self {
+                            remote_ops.borrow_mut().push(message);
+                        }
+                    }
+                } else if text.starts_with('[') {
                     if let Some((client_id, clip_id, op)) = parse_note_op(&text) {
                         if client_id != local {
-                            remote_ops.borrow_mut().push(RemoteOp {
+                            remote_ops.borrow_mut().push(RemoteMessage::Op(RemoteOp {
                                 client_id,
                                 clip_id,
                                 op,
-                            });
+                            }));
                         }
                     }
                 } else if let Some(peer) = parse_presence(&text) {
@@ -208,14 +258,22 @@ impl App {
             collab_doc: CollabDoc::new(),
             collab_clip: None,
             pending_remote_ops,
+            text_editor: None,
+            text_note_id: None,
+            wheel_accum: 0.0,
             key_cb: None,
             pointer_down_cb: None,
             pointer_move_cb: None,
             pointer_up_cb: None,
+            wheel_cb: None,
+            dblclick_cb: None,
+            text_click_cb: None,
             resize_cb: None,
             tick_cb: None,
             presence_cb,
         };
+        app.piano_roll
+            .set_id_prefix(format!("{}-note", app.client_id));
 
         let mut status = "未保存 · Demo".to_string();
         match app.repo.load() {
@@ -304,7 +362,7 @@ impl App {
         let key = format!("{track_id}/{clip_id}");
         if self.collab_clip.as_deref() != Some(key.as_str()) {
             self.collab_doc = CollabDoc::from_notes(&notes);
-            self.collab_clip = Some(key);
+            self.collab_clip = Some(key.clone());
         }
         self.piano_roll.set_notes(notes);
         self.piano_roll.set_pitch_top(60);
@@ -312,7 +370,9 @@ impl App {
         self.piano_clip = Some((track_id, clip_id));
         self.piano_open = true;
         self.sync_piano_layout();
-        self.shell.set_status("钢琴卷帘：拖动编辑，P 返回");
+        self.request_full_sync(&key);
+        self.shell
+            .set_status("钢琴卷帘：V 工具切换，滚轮上下滚动，P 返回");
     }
 
     fn reload_piano(&mut self) {
@@ -323,9 +383,17 @@ impl App {
         match self.clip_notes(&track_id, &clip_id) {
             Some(notes) => {
                 let key = format!("{track_id}/{clip_id}");
-                self.collab_doc = CollabDoc::from_notes(&notes);
-                self.collab_clip = Some(key);
-                self.piano_roll.set_notes(notes);
+                let is_same_clip = self.collab_clip.as_deref() == Some(key.as_str());
+                let snapshot = CollabDoc::from_notes(&notes);
+                if is_same_clip {
+                    self.collab_doc.merge(&snapshot);
+                } else {
+                    self.collab_doc = snapshot;
+                    self.collab_clip = Some(key.clone());
+                    self.request_full_sync(&key);
+                }
+                let merged: Vec<Note> = self.collab_doc.notes().into_iter().cloned().collect();
+                self.piano_roll.set_notes(merged);
                 self.sync_piano_layout();
             }
             None => {
@@ -573,6 +641,17 @@ impl App {
     }
 
     fn on_key(&mut self, key: &str, modifiers: KeyModifiers) {
+        if self.text_editor.is_some() {
+            match key {
+                "Escape" => {
+                    self.close_text_editor();
+                    self.render_now();
+                }
+                "Enter" => self.save_text_editor(),
+                _ => {}
+            }
+            return;
+        }
         if self.handle_piano_key(key, modifiers) {
             return;
         }
@@ -594,6 +673,13 @@ impl App {
             return false;
         }
         if key == "Escape" {
+            let cancelled = self.piano_roll.cancel_select();
+            self.piano_roll.cancel_drag();
+            if cancelled {
+                self.shell.set_status("已取消框选");
+                self.render_now();
+                return true;
+            }
             self.toggle_piano();
             self.render_now();
             return true;
@@ -615,6 +701,13 @@ impl App {
             }
             return true;
         }
+        if !modifiers.command() && key.eq_ignore_ascii_case("v") {
+            let tool = self.piano_roll.tool.cycle();
+            self.piano_roll.set_tool(tool);
+            self.shell.set_status(format!("工具：{}", tool.label()));
+            self.render_now();
+            return true;
+        }
         if modifiers.command() && key.eq_ignore_ascii_case("a") {
             self.piano_roll.select_all();
             self.set_piano_selection_status();
@@ -627,6 +720,14 @@ impl App {
         if !modifiers.command() && key.eq_ignore_ascii_case("g") {
             let grid = self.piano_roll.cycle_snap();
             self.shell.set_status(format!("吸附 {}", grid.label()));
+            self.render_now();
+            return true;
+        }
+        if key == "PageUp" || key == "PageDown" {
+            let rows = if key == "PageUp" { 8 } else { -8 };
+            self.piano_roll.scroll_pitch(rows);
+            self.shell
+                .set_status(format!("音高滚动至 {}", self.piano_roll.pitch_top));
             self.render_now();
             return true;
         }
@@ -728,38 +829,118 @@ impl App {
         }
     }
 
+    fn request_full_sync(&mut self, clip_key: &str) {
+        let Some(channel) = &self.channel else {
+            return;
+        };
+        let message = SyncRequestMessage {
+            kind: SYNC_REQUEST_KIND.to_string(),
+            client_id: self.client_id.clone(),
+            clip_id: clip_key.to_string(),
+        };
+        if let Ok(text) = serde_json::to_string(&message) {
+            let _ = channel.post_message(&JsValue::from_str(&text));
+        }
+    }
+
+    fn send_full_state(&mut self) {
+        let Some(clip_key) = self.collab_clip.clone() else {
+            return;
+        };
+        let Some(channel) = &self.channel else {
+            return;
+        };
+        let message = SyncStateMessage {
+            kind: SYNC_STATE_KIND.to_string(),
+            client_id: self.client_id.clone(),
+            clip_id: clip_key,
+            doc: self.collab_doc.clone(),
+        };
+        if let Ok(text) = serde_json::to_string(&message) {
+            let _ = channel.post_message(&JsValue::from_str(&text));
+        }
+    }
+
+    /// Applies the merged collaboration document to the editor without
+    /// touching local undo history.
+    fn apply_collab_state(&mut self) -> usize {
+        let mut applied = 0;
+        let existing: Vec<String> = self
+            .piano_roll
+            .notes()
+            .iter()
+            .map(|note| note.id.clone())
+            .collect();
+        for note_id in existing {
+            if self.collab_doc.note(&note_id).is_none() && self.piano_roll.remove_remote(&note_id) {
+                applied += 1;
+            }
+        }
+        let snapshot: Vec<Note> = self.collab_doc.notes().into_iter().cloned().collect();
+        for note in snapshot {
+            if self.piano_roll.apply_remote(note) {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
     fn apply_remote_ops(&mut self) {
         let mut queue = self.pending_remote_ops.borrow_mut();
-        let ops: Vec<RemoteOp> = queue.drain(..).collect();
+        let messages: Vec<RemoteMessage> = queue.drain(..).collect();
         drop(queue);
         let Some((track_id, clip_id)) = self.piano_clip.clone() else {
             return;
         };
         let clip_key = format!("{track_id}/{clip_id}");
         let mut applied = 0;
-        for remote in ops {
-            if !self.piano_open || remote.clip_id != clip_key {
-                continue;
-            }
-            self.collab_doc.apply_remote(&remote.client_id, &remote.op);
-            let note_id = remote.op.note_id().to_string();
-            match self.collab_doc.note(&note_id).cloned() {
-                Some(note) => {
-                    if self.piano_roll.apply_remote(note) {
-                        applied += 1;
+        let mut got_full_state = false;
+        for message in messages {
+            match message {
+                RemoteMessage::Op(remote) => {
+                    if !self.piano_open || remote.clip_id != clip_key {
+                        continue;
+                    }
+                    self.collab_doc.apply_remote(&remote.client_id, &remote.op);
+                    let note_id = remote.op.note_id().to_string();
+                    match self.collab_doc.note(&note_id).cloned() {
+                        Some(note) => {
+                            if self.piano_roll.apply_remote(note) {
+                                applied += 1;
+                            }
+                        }
+                        None => {
+                            if self.piano_roll.remove_remote(&note_id) {
+                                applied += 1;
+                            }
+                        }
                     }
                 }
-                None => {
-                    if self.piano_roll.remove_remote(&note_id) {
-                        applied += 1;
+                RemoteMessage::SyncRequest { clip_id, .. } => {
+                    if self.piano_open && clip_id == clip_key {
+                        self.send_full_state();
                     }
+                }
+                RemoteMessage::SyncState { clip_id, doc, .. } => {
+                    if !self.piano_open || clip_id != clip_key {
+                        continue;
+                    }
+                    self.collab_doc.merge(&doc);
+                    applied += self.apply_collab_state();
+                    got_full_state = true;
                 }
             }
         }
         if applied > 0 {
             self.sync_piano_to_project();
+            self.shell.set_status(if got_full_state {
+                format!("已同步完整状态 · {} 音符", self.piano_roll.notes().len())
+            } else {
+                format!("已同步远端编辑 · {} 音符", self.piano_roll.notes().len())
+            });
+        } else if got_full_state {
             self.shell.set_status(format!(
-                "已同步远端编辑 · {} 音符",
+                "完整状态已同步 · {} 音符",
                 self.piano_roll.notes().len()
             ));
         }
@@ -781,12 +962,34 @@ impl App {
         }
     }
 
-    fn on_pointer_down(&mut self, pos: Point, alt: bool) {
+    fn on_pointer_down(&mut self, pos: Point, alt: bool, shift: bool) {
+        if self.text_editor.is_some() {
+            self.close_text_editor();
+            self.render_now();
+            return;
+        }
         if self.piano_open && self.shell.dialog.is_none() && self.piano_panel().contains(pos) {
             let panel = self.piano_panel();
             let clip = pianoroll::note_clip(panel);
             if pos.x >= clip[0] && pos.x < clip[2] && pos.y >= clip[1] && pos.y < clip[3] {
                 let y = f64::from(pos.y - clip[1]);
+                if self.piano_roll.tool == Tool::Select {
+                    if !shift
+                        && self.piano_roll.hit(pos.x, y).is_some()
+                        && self.piano_roll.begin_drag(pos.x, y, alt, alt).is_some()
+                    {
+                        self.shell.set_status("拖动编辑中");
+                        self.render_now();
+                        return;
+                    }
+                    let marquee = self.piano_roll.begin_select(pos.x, y, shift);
+                    self.set_piano_selection_status();
+                    if marquee {
+                        self.shell.set_status("框选中");
+                    }
+                    self.render_now();
+                    return;
+                }
                 if self.piano_roll.begin_drag(pos.x, y, alt, alt).is_some() {
                     self.shell.set_status("拖动编辑中");
                     self.render_now();
@@ -803,6 +1006,12 @@ impl App {
         if self.piano_open && self.shell.dialog.is_none() {
             let panel = self.piano_panel();
             let clip = pianoroll::note_clip(panel);
+            if self.piano_roll.marquee_active() {
+                let y = f64::from(pos.y - clip[1]);
+                self.piano_roll.update_select(pos.x, y);
+                self.render_now();
+                return;
+            }
             if self.piano_roll.draft_kind().is_some() {
                 let y = f64::from(pos.y - clip[1]);
                 self.piano_roll.update_drag(pos.x, y, alt, PPQ);
@@ -828,6 +1037,15 @@ impl App {
     }
 
     fn on_pointer_up(&mut self) {
+        if self.piano_open && self.piano_roll.marquee_active() {
+            let count = self.piano_roll.commit_select();
+            self.shell.set_status(format!("框选 {count} 音符"));
+            let tick = self.shell.transport.position_ticks;
+            self.last_presence_ms = 0.0;
+            self.broadcast_cursor(tick);
+            self.render_now();
+            return;
+        }
         if self.piano_open && self.piano_roll.draft_kind().is_some() {
             let changed = self.piano_roll.commit_drag();
             if changed > 0 {
@@ -913,6 +1131,174 @@ impl App {
         }
     }
 
+    fn begin_text_edit(&mut self, note_id: &str, x: f32, y: f32) -> Result<(), JsValue> {
+        let Some(note) = self.piano_roll.note(note_id).cloned() else {
+            return Ok(());
+        };
+        self.close_text_editor();
+        let document = self
+            .window
+            .document()
+            .ok_or_else(|| JsValue::from_str("document unavailable"))?;
+        let width = self
+            .window
+            .inner_width()
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(800.0) as f32;
+        let left = x.clamp(8.0, (width - 300.0).max(8.0));
+        let top = y.clamp(8.0, 500.0);
+        let overlay: HtmlElement = document.create_element("div")?.dyn_into()?;
+        overlay.set_id("dawol-note-text");
+        overlay.set_attribute(
+            "style",
+            &format!(
+                "position:fixed;left:{left}px;top:{top}px;z-index:20;width:260px;\
+                 display:flex;flex-direction:column;gap:5px;padding:10px;\
+                 background:#242424;color:#eee;border:1px solid #555;border-radius:6px;\
+                 font:12px ui-sans-serif,system-ui,sans-serif;box-shadow:0 8px 24px #000a;"
+            ),
+        )?;
+        for (id, label, value) in [
+            ("dawol-lyric", "歌词", note.lyric.as_str()),
+            ("dawol-phoneme", "音素", note.phoneme.as_str()),
+            ("dawol-technique", "技法", note.technique.as_str()),
+        ] {
+            let label_el: HtmlElement = document.create_element("label")?.dyn_into()?;
+            label_el.set_text_content(Some(label));
+            label_el.set_attribute("for", id)?;
+            overlay.append_child(&label_el)?;
+            let input: HtmlInputElement = document.create_element("input")?.dyn_into()?;
+            input.set_id(id);
+            input.set_type("text");
+            input.set_value(value);
+            input.set_attribute(
+                "style",
+                "background:#171717;color:#eee;border:1px solid #444;border-radius:3px;\
+                 padding:4px;font:12px ui-sans-serif,system-ui,sans-serif;",
+            )?;
+            overlay.append_child(&input)?;
+        }
+        let row: HtmlElement = document.create_element("div")?.dyn_into()?;
+        row.set_attribute("style", "display:flex;gap:8px;justify-content:flex-end;")?;
+        let save: HtmlElement = document.create_element("button")?.dyn_into()?;
+        save.set_id("dawol-text-save");
+        save.set_text_content(Some("保存"));
+        save.set_attribute("type", "button")?;
+        let cancel: HtmlElement = document.create_element("button")?.dyn_into()?;
+        cancel.set_id("dawol-text-cancel");
+        cancel.set_text_content(Some("取消"));
+        cancel.set_attribute("type", "button")?;
+        row.append_child(&save)?;
+        row.append_child(&cancel)?;
+        overlay.append_child(&row)?;
+        if let Some(body) = document.body() {
+            body.append_child(&overlay)?;
+        }
+        self.text_editor = Some(overlay);
+        self.text_note_id = Some(note_id.to_string());
+        if let Some(input) = document
+            .get_element_by_id("dawol-lyric")
+            .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
+        {
+            let _ = input.focus();
+        }
+        Ok(())
+    }
+
+    fn close_text_editor(&mut self) {
+        if let Some(editor) = self.text_editor.take() {
+            if let Some(parent) = editor.parent_node() {
+                let _ = parent.remove_child(&editor);
+            }
+        }
+        self.text_note_id = None;
+        if let Ok(canvas) = self.canvas.clone().dyn_into::<HtmlElement>() {
+            let _ = canvas.focus();
+        }
+    }
+
+    fn text_input_value(&self, id: &str) -> String {
+        self.window
+            .document()
+            .and_then(|document| document.get_element_by_id(id))
+            .and_then(|element| element.dyn_into::<HtmlInputElement>().ok())
+            .map_or_else(String::new, |input| input.value())
+    }
+
+    fn save_text_editor(&mut self) {
+        let Some(note_id) = self.text_note_id.clone() else {
+            return;
+        };
+        let lyric = self.text_input_value("dawol-lyric");
+        let phoneme = self.text_input_value("dawol-phoneme");
+        let technique = self.text_input_value("dawol-technique");
+        let changed = self
+            .piano_roll
+            .set_note_text(&note_id, lyric, phoneme, technique);
+        self.close_text_editor();
+        if changed {
+            self.after_piano_edit("改文本");
+        } else {
+            self.shell.set_status("文本未修改");
+        }
+        self.render_now();
+    }
+
+    fn on_document_click(&mut self, event: &Event) {
+        let Some(target) = event.target() else {
+            return;
+        };
+        let Ok(element) = target.dyn_into::<HtmlElement>() else {
+            return;
+        };
+        match element.id().as_str() {
+            "dawol-text-save" => {
+                event.prevent_default();
+                self.save_text_editor();
+            }
+            "dawol-text-cancel" => {
+                event.prevent_default();
+                self.close_text_editor();
+                self.render_now();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_double_click(&mut self, pos: Point) {
+        if !self.piano_open || self.shell.dialog.is_some() {
+            return;
+        }
+        let panel = self.piano_panel();
+        let clip = pianoroll::note_clip(panel);
+        if pos.x < clip[0] || pos.x >= clip[2] || pos.y < clip[1] || pos.y >= clip[3] {
+            return;
+        }
+        let Some(hit) = self.piano_roll.hit(pos.x, f64::from(pos.y - clip[1])) else {
+            return;
+        };
+        if let Err(error) = self.begin_text_edit(&hit.note_id, pos.x, pos.y) {
+            web_sys::console::error_1(&error);
+        }
+    }
+
+    fn on_wheel(&mut self, delta_y: f64) {
+        if !self.piano_open || self.shell.dialog.is_some() {
+            return;
+        }
+        self.wheel_accum -= delta_y;
+        let row = self.piano_roll.row_height.max(1.0);
+        let rows = (self.wheel_accum / row).trunc() as i32;
+        if rows != 0 {
+            self.wheel_accum -= f64::from(rows) * row;
+            self.piano_roll.scroll_pitch(rows);
+            self.shell
+                .set_status(format!("音高滚动至 {}", self.piano_roll.pitch_top));
+            self.render_now();
+        }
+    }
+
     fn install_handlers(app: &Rc<RefCell<App>>) -> Result<(), JsValue> {
         let key_app = app.clone();
         let key_cb = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
@@ -926,7 +1312,8 @@ impl App {
                 alt: event.alt_key(),
                 meta: event.meta_key(),
             };
-            if is_shortcut(&key, modifiers) {
+            let editing = key_app.borrow().text_editor.is_some();
+            if !editing && is_shortcut(&key, modifiers) {
                 event.prevent_default();
             }
             key_app.borrow_mut().on_key(&key, modifiers);
@@ -941,7 +1328,8 @@ impl App {
             event.prevent_default();
             let pos = pointer_pos(&event, &down_app.borrow().canvas);
             let alt = event.alt_key();
-            down_app.borrow_mut().on_pointer_down(pos, alt);
+            let shift = event.shift_key();
+            down_app.borrow_mut().on_pointer_down(pos, alt, shift);
         });
         app.borrow()
             .canvas
@@ -967,6 +1355,41 @@ impl App {
             .canvas
             .add_event_listener_with_callback("pointerup", up_cb.as_ref().unchecked_ref())?;
         app.borrow_mut().pointer_up_cb = Some(up_cb);
+
+        let wheel_app = app.clone();
+        let wheel_cb = Closure::<dyn FnMut(WheelEvent)>::new(move |event: WheelEvent| {
+            if wheel_app.borrow().piano_open {
+                event.prevent_default();
+            }
+            wheel_app.borrow_mut().on_wheel(event.delta_y());
+        });
+        app.borrow()
+            .canvas
+            .add_event_listener_with_callback("wheel", wheel_cb.as_ref().unchecked_ref())?;
+        app.borrow_mut().wheel_cb = Some(wheel_cb);
+
+        let dbl_app = app.clone();
+        let dbl_cb = Closure::<dyn FnMut(MouseEvent)>::new(move |event: MouseEvent| {
+            if dbl_app.borrow().piano_open {
+                event.prevent_default();
+            }
+            let pos = mouse_pos(&event, &dbl_app.borrow().canvas);
+            dbl_app.borrow_mut().on_double_click(pos);
+        });
+        app.borrow()
+            .canvas
+            .add_event_listener_with_callback("dblclick", dbl_cb.as_ref().unchecked_ref())?;
+        app.borrow_mut().dblclick_cb = Some(dbl_cb);
+
+        let click_app = app.clone();
+        let click_cb = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+            click_app.borrow_mut().on_document_click(&event);
+        });
+        if let Some(document) = app.borrow().window.document() {
+            document
+                .add_event_listener_with_callback("click", click_cb.as_ref().unchecked_ref())?;
+        }
+        app.borrow_mut().text_click_cb = Some(click_cb);
 
         let resize_app = app.clone();
         let resize_cb = Closure::<dyn FnMut()>::new(move || {
@@ -1011,16 +1434,21 @@ fn is_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
             | "ArrowRight"
             | "ArrowUp"
             | "ArrowDown"
+            | "PageUp"
+            | "PageDown"
             | "Delete"
             | "Backspace"
             | "["
             | "]"
             | "p"
             | "P"
+            | "v"
+            | "V"
     ) || (modifiers.command()
         && (key.eq_ignore_ascii_case("s")
             || key.eq_ignore_ascii_case("o")
-            || key.eq_ignore_ascii_case("z")))
+            || key.eq_ignore_ascii_case("z")
+            || key.eq_ignore_ascii_case("v")))
 }
 
 fn pointer_pos(event: &PointerEvent, canvas: &HtmlCanvasElement) -> Point {
@@ -1031,8 +1459,35 @@ fn pointer_pos(event: &PointerEvent, canvas: &HtmlCanvasElement) -> Point {
     )
 }
 
+fn mouse_pos(event: &MouseEvent, canvas: &HtmlCanvasElement) -> Point {
+    let rect = canvas.get_bounding_client_rect();
+    Point::new(
+        (event.client_x() as f64 - rect.left()) as f32,
+        (event.client_y() as f64 - rect.top()) as f32,
+    )
+}
+
 fn parse_note_op(text: &str) -> Option<(String, String, NoteOp)> {
     serde_json::from_str(text).ok()
+}
+
+fn parse_sync_message(text: &str) -> Option<RemoteMessage> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let kind = value.get("kind")?.as_str()?;
+    let client_id = value.get("client_id")?.as_str()?.to_string();
+    let clip_id = value.get("clip_id")?.as_str()?.to_string();
+    match kind {
+        SYNC_REQUEST_KIND => Some(RemoteMessage::SyncRequest { client_id, clip_id }),
+        SYNC_STATE_KIND => {
+            let doc = serde_json::from_value(value.get("doc")?.clone()).ok()?;
+            Some(RemoteMessage::SyncState {
+                client_id,
+                clip_id,
+                doc,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn parse_presence(text: &str) -> Option<PeerPresence> {

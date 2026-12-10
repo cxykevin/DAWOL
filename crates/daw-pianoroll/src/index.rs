@@ -168,6 +168,9 @@ mod tests {
             tick,
             dur,
             velocity: 100,
+            lyric: String::new(),
+            phoneme: String::new(),
+            technique: String::new(),
         }
     }
 
@@ -228,6 +231,9 @@ mod tests {
                 tick: (i as u64 / PITCH_COUNT as u64) * 8,
                 dur: 4,
                 velocity: 100,
+                lyric: String::new(),
+                phoneme: String::new(),
+                technique: String::new(),
             })
             .collect();
         let index = NoteIndex::build(&notes);

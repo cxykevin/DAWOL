@@ -97,7 +97,7 @@ impl NoteOp {
 
 /// In-memory note document with tombstones.  Deletion wins when the tombstone
 /// clock is at least the note clock; otherwise the newer edit wins.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CollabDoc {
     notes: BTreeMap<String, Note>,
     clocks: BTreeMap<String, u64>,
@@ -529,6 +529,32 @@ mod tests {
         );
         assert!(a.note("n1").is_none());
         assert_eq!(a.tombstones().get("n1"), Some(&2));
+    }
+
+    #[test]
+    fn serialized_snapshot_repairs_stale_replica() {
+        let initial = vec![note("n1", 80), note("n2", 90)];
+        let mut source = CollabDoc::from_notes(&initial);
+        source.apply_local(
+            "a",
+            NoteOp::Upsert {
+                note: Note::new("n1", 60, 960, 240, 100),
+                logical_clock: 1,
+            },
+        );
+        source.apply_local(
+            "a",
+            NoteOp::Delete {
+                note_id: "n2".to_string(),
+                logical_clock: 2,
+            },
+        );
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let snapshot: CollabDoc = serde_json::from_slice(&bytes).unwrap();
+        let mut stale = CollabDoc::from_notes(&initial);
+        stale.merge(&snapshot);
+        assert_eq!(stale.note("n1").unwrap().tick, 960);
+        assert!(stale.note("n2").is_none());
     }
 
     #[test]

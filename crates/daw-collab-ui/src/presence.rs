@@ -205,6 +205,9 @@ mod tests {
             tick,
             dur: 480,
             velocity: 100,
+            lyric: String::new(),
+            phoneme: String::new(),
+            technique: String::new(),
         }
     }
 

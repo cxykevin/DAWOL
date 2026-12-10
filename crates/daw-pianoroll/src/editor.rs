@@ -125,6 +125,15 @@ impl SnapConfig {
         let step = self.grid.ticks(ppq).max(1);
         ((tick.saturating_add(step / 2) / step) * step).min(MAX_TICK)
     }
+
+    /// Snaps to the start of the grid cell containing `tick`.  Note creation
+    /// uses this so clicking the second half of a cell does not jump to the
+    /// next cell.
+    #[must_use]
+    pub fn snap_floor(&self, tick: u64, ppq: u32) -> u64 {
+        let step = self.grid.ticks(ppq).max(1);
+        (tick / step * step).min(MAX_TICK)
+    }
 }
 
 /// A note hit in the roll.
@@ -141,6 +150,42 @@ pub enum DragKind {
     Move,
     Resize,
     Create,
+}
+
+/// Primary piano-roll tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// Click empty space to draw, drag notes to move/resize.
+    Draw,
+    /// Click notes to select, drag empty space for a marquee.
+    Select,
+}
+
+impl Tool {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Draw => "画笔",
+            Self::Select => "选择",
+        }
+    }
+
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Draw => Self::Select,
+            Self::Select => Self::Draw,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marquee {
+    origin_tick: u64,
+    origin_pitch: u8,
+    current_tick: u64,
+    current_pitch: u8,
+    additive: bool,
 }
 
 /// One reversible note edit.
@@ -198,6 +243,9 @@ struct DragDraft {
     kind: DragKind,
     origin_tick: u64,
     origin_pitch: u8,
+    origin_x: f32,
+    origin_y: f64,
+    moved: bool,
     base: Vec<Note>,
     preview: Vec<Note>,
 }
@@ -214,6 +262,9 @@ pub struct PianoRoll {
     pub hovered: Option<String>,
     pub remote_selection: BTreeSet<String>,
     pub snap: SnapConfig,
+    pub tool: Tool,
+    marquee: Option<Marquee>,
+    id_prefix: String,
     undo: Vec<Vec<Change>>,
     redo: Vec<Vec<Change>>,
     draft: Option<DragDraft>,
@@ -242,6 +293,9 @@ impl PianoRoll {
             hovered: None,
             remote_selection: BTreeSet::new(),
             snap: SnapConfig::default(),
+            tool: Tool::Draw,
+            marquee: None,
+            id_prefix: "note".to_string(),
             undo: Vec::new(),
             redo: Vec::new(),
             draft: None,
@@ -326,6 +380,137 @@ impl PianoRoll {
     /// Selects every note in the clip.
     pub fn select_all(&mut self) {
         self.selection = self.notes.iter().map(|note| note.id.clone()).collect();
+    }
+
+    /// Switches tool, cancelling any in-flight draft/marquee.
+    pub fn set_tool(&mut self, tool: Tool) {
+        if self.tool != tool {
+            self.tool = tool;
+            self.draft = None;
+            self.marquee = None;
+        }
+    }
+
+    /// Starts a select-tool gesture.  Returns true when a marquee is active;
+    /// a click on a note just updates the selection.
+    pub fn begin_select(&mut self, x: f32, y: f64, additive: bool) -> bool {
+        let Some(pitch) = self.pitch_at_y(y) else {
+            return false;
+        };
+        let tick = self.tick_at_x(x);
+        if let Some(hit) = self.hit(x, y) {
+            if additive {
+                self.toggle_select(&hit.note_id);
+            } else {
+                self.select_only(hit.note_id);
+            }
+            self.marquee = None;
+            return false;
+        }
+        if !additive {
+            self.selection.clear();
+        }
+        self.marquee = Some(Marquee {
+            origin_tick: tick,
+            origin_pitch: pitch,
+            current_tick: tick,
+            current_pitch: pitch,
+            additive,
+        });
+        true
+    }
+
+    /// Updates the marquee; returns false when no marquee is active.
+    pub fn update_select(&mut self, x: f32, y: f64) -> bool {
+        let tick = self.tick_at_x(x);
+        let pitch = self.pitch_at_y(y);
+        let Some(marquee) = self.marquee.as_mut() else {
+            return false;
+        };
+        marquee.current_tick = tick;
+        if let Some(pitch) = pitch {
+            marquee.current_pitch = pitch;
+        }
+        true
+    }
+
+    /// Commits the marquee as a selection, returning the selected note count.
+    pub fn commit_select(&mut self) -> usize {
+        let Some(marquee) = self.marquee.take() else {
+            return 0;
+        };
+        let tick_lo = marquee.origin_tick.min(marquee.current_tick);
+        let tick_hi = marquee
+            .origin_tick
+            .max(marquee.current_tick)
+            .saturating_add(1);
+        let pitch_lo = marquee.origin_pitch.min(marquee.current_pitch);
+        let pitch_hi = marquee.origin_pitch.max(marquee.current_pitch);
+        let indices = self.index.query(pitch_lo, pitch_hi, tick_lo, tick_hi);
+        if !marquee.additive {
+            self.selection.clear();
+        }
+        for index in indices {
+            if let Some(note) = self.notes.get(index) {
+                self.selection.insert(note.id.clone());
+            }
+        }
+        self.selection.len()
+    }
+
+    /// Cancels an in-flight marquee; returns true when one was active.
+    pub fn cancel_select(&mut self) -> bool {
+        self.marquee.take().is_some()
+    }
+
+    #[must_use]
+    pub fn marquee_active(&self) -> bool {
+        self.marquee.is_some()
+    }
+
+    /// Rectangle of the active marquee in absolute logical pixels.
+    #[must_use]
+    pub fn marquee_rect(&self, clip: [f32; 4]) -> Option<[f32; 4]> {
+        let marquee = self.marquee?;
+        let tick_lo = marquee.origin_tick.min(marquee.current_tick);
+        let tick_hi = marquee.origin_tick.max(marquee.current_tick);
+        let x0 = self.viewport.tick_to_x(tick_lo) as f32;
+        let x1 = self.viewport.tick_to_x(tick_hi) as f32;
+        let pitch_hi = marquee.origin_pitch.max(marquee.current_pitch);
+        let pitch_lo = marquee.origin_pitch.min(marquee.current_pitch);
+        let y0 =
+            clip[1] + (f32::from(self.pitch_top) - f32::from(pitch_hi)) * self.row_height as f32;
+        let y1 = clip[1]
+            + (f32::from(self.pitch_top) - f32::from(pitch_lo) + 1.0) * self.row_height as f32;
+        let x = x0.min(x1);
+        let y = y0.min(y1);
+        Some([x, y, (x0.max(x1) - x).max(1.0), (y0.max(y1) - y).max(1.0)])
+    }
+
+    /// Scrolls the visible pitch window by semitones.
+    pub fn scroll_pitch(&mut self, delta: i32) {
+        self.pitch_top = (i32::from(self.pitch_top) + delta).clamp(0, 127) as u8;
+    }
+
+    /// Replaces a note's lyric/phoneme/technique as one undoable change.
+    pub fn set_note_text(
+        &mut self,
+        note_id: &str,
+        lyric: impl Into<String>,
+        phoneme: impl Into<String>,
+        technique: impl Into<String>,
+    ) -> bool {
+        let Some(before) = self.note(note_id).cloned() else {
+            return false;
+        };
+        let mut after = before.clone();
+        after.lyric = lyric.into();
+        after.phoneme = phoneme.into();
+        after.technique = technique.into();
+        if after == before {
+            return false;
+        }
+        self.commit_changes(vec![Change::update(before, after)], true)
     }
 
     /// Copies the current selection into the editor clipboard.
@@ -506,12 +691,15 @@ impl PianoRoll {
                 kind,
                 origin_tick: tick,
                 origin_pitch: pitch,
+                origin_x: x,
+                origin_y: y,
+                moved: false,
                 base,
                 preview,
             }
         } else {
             let id = self.fresh_id();
-            let start = self.snap.snap_force(tick, PPQ);
+            let start = self.snap.snap_floor(tick, PPQ);
             let note = Note::new(
                 id.clone(),
                 pitch,
@@ -525,6 +713,9 @@ impl PianoRoll {
                 kind: DragKind::Create,
                 origin_tick: start,
                 origin_pitch: pitch,
+                origin_x: x,
+                origin_y: y,
+                moved: false,
                 base: Vec::new(),
                 preview: vec![note],
             }
@@ -539,6 +730,15 @@ impl PianoRoll {
         let Some(mut draft) = self.draft.take() else {
             return false;
         };
+        if !draft.moved {
+            let dx = f64::from(x - draft.origin_x);
+            let dy = y - draft.origin_y;
+            if dx.hypot(dy) < 3.0 {
+                self.draft = Some(draft);
+                return false;
+            }
+            draft.moved = true;
+        }
         let tick = self.tick_at_x(x);
         let pitch = self.pitch_at_y(y).unwrap_or(draft.origin_pitch);
         match draft.kind {
@@ -579,7 +779,7 @@ impl PianoRoll {
                     .collect();
             }
             DragKind::Create => {
-                let end = self.snap.snap_force(tick, ppq);
+                let end = self.snap.snap_floor(tick, ppq);
                 let start = draft.origin_tick.min(end);
                 let dur = draft
                     .origin_tick
@@ -707,7 +907,7 @@ impl PianoRoll {
         let note = Note::new(
             id.clone(),
             pitch.min(127),
-            self.snap.snap_force(tick, PPQ),
+            self.snap.snap_floor(tick, PPQ),
             dur.max(1),
             velocity.clamp(1, 127),
         );
@@ -768,9 +968,16 @@ impl PianoRoll {
         copy
     }
 
+    pub fn set_id_prefix(&mut self, prefix: impl Into<String>) {
+        let prefix = prefix.into();
+        if !prefix.is_empty() {
+            self.id_prefix = prefix;
+        }
+    }
+
     fn fresh_id(&mut self) -> String {
         loop {
-            let id = format!("note-{}", self.next_id);
+            let id = format!("{}-{}", self.id_prefix, self.next_id);
             self.next_id = self.next_id.saturating_add(1);
             if !self.notes.iter().any(|note| note.id == id) {
                 return id;
@@ -878,6 +1085,9 @@ mod tests {
         assert_eq!(tight.snap(238, 960, 1.0, false), 238);
         assert_eq!(config.snap(238, 960, 1.0, true), 238);
         assert_eq!(config.snap_force(238, 960), 240);
+        assert_eq!(config.snap_floor(238, 960), 0);
+        assert_eq!(config.snap_floor(960, 960), 960);
+        assert_eq!(config.snap_floor(1_199, 960), 960);
     }
 
     #[test]
@@ -956,6 +1166,30 @@ mod tests {
     }
 
     #[test]
+    fn tiny_pointer_jitter_does_not_move_a_note() {
+        let mut roll = PianoRoll::new(vec![note("a", 60, 0)]);
+        roll.set_viewport(Viewport::with_origin(1.0, 0.0, 100.0));
+        roll.set_pitch_top(64);
+        let y = f64::from(roll.pitch_y(60)) + 2.0;
+        assert_eq!(
+            roll.begin_drag(101.0, y, false, false),
+            Some(DragKind::Move)
+        );
+        assert!(!roll.update_drag(102.0, y + 1.0, false, 960));
+        assert_eq!(roll.commit_drag(), 0);
+        assert_eq!(roll.note("a").unwrap().tick, 0);
+        assert_eq!(roll.note("a").unwrap().pitch, 60);
+
+        assert_eq!(
+            roll.begin_drag(101.0, y, false, false),
+            Some(DragKind::Move)
+        );
+        assert!(roll.update_drag(111.0, y, false, 960));
+        assert_eq!(roll.commit_drag(), 1);
+        assert!(roll.note("a").unwrap().tick > 0);
+    }
+
+    #[test]
     fn alt_copy_gets_new_ids() {
         let mut roll = PianoRoll::new(vec![note("a", 60, 0)]);
         roll.set_viewport(Viewport::with_origin(1.0, 0.0, 100.0));
@@ -1012,5 +1246,86 @@ mod tests {
         assert!(roll.apply_remote(note("a", 64, 480)));
         assert!(roll.remove_remote("a"));
         assert!(roll.drain_changes().is_empty());
+    }
+
+    #[test]
+    fn create_uses_cell_start_not_nearest_grid() {
+        let mut roll = PianoRoll::new(Vec::new());
+        roll.set_viewport(Viewport::with_origin(1.0, 0.0, 0.0));
+        roll.set_pitch_top(64);
+        let y = f64::from(roll.pitch_y(60)) + 2.0;
+        assert_eq!(
+            roll.begin_drag(238.0, y, false, false),
+            Some(DragKind::Create)
+        );
+        assert_eq!(roll.draft_notes()[0].tick, 0);
+        assert_eq!(
+            roll.begin_drag(478.0, y, false, false),
+            Some(DragKind::Create)
+        );
+        assert_eq!(roll.draft_notes()[0].tick, 240);
+    }
+
+    #[test]
+    fn select_marquee_selects_intersecting_notes_and_adds() {
+        let mut roll = PianoRoll::new(vec![note("a", 60, 0), note("b", 62, 480)]);
+        roll.set_viewport(Viewport::with_origin(1.0, 0.0, 0.0));
+        roll.set_pitch_top(64);
+        roll.set_tool(Tool::Select);
+        let start_y = f64::from(roll.pitch_y(62)) + 2.0;
+        assert!(roll.begin_select(300.0, start_y, false));
+        let end_y = f64::from(roll.pitch_y(60)) + 2.0;
+        assert!(roll.update_select(700.0, end_y));
+        let rect = roll.marquee_rect([0.0, 0.0, 800.0, 500.0]).unwrap();
+        assert!(rect[2] > 0.0 && rect[3] > 0.0);
+        assert_eq!(roll.commit_select(), 1);
+        assert!(roll.selection.contains("b"));
+        assert!(!roll.selection.contains("a"));
+
+        assert!(roll.begin_select(300.0, end_y, true));
+        assert!(roll.update_select(100.0, end_y));
+        assert_eq!(roll.commit_select(), 2);
+        assert!(roll.selection.contains("a"));
+        assert!(roll.selection.contains("b"));
+    }
+
+    #[test]
+    fn scroll_pitch_is_clamped() {
+        let mut roll = PianoRoll::new(Vec::new());
+        roll.set_pitch_top(60);
+        roll.scroll_pitch(10);
+        assert_eq!(roll.pitch_top, 70);
+        roll.scroll_pitch(-100);
+        assert_eq!(roll.pitch_top, 0);
+        roll.scroll_pitch(500);
+        assert_eq!(roll.pitch_top, 127);
+    }
+
+    #[test]
+    fn generated_ids_use_client_prefix() {
+        let mut roll = PianoRoll::new(Vec::new());
+        roll.set_id_prefix("client-a-note");
+        let first = roll.insert_note(60, 0, 240, 100);
+        let second = roll.insert_note(62, 480, 240, 100);
+        assert_eq!(first, "client-a-note-1");
+        assert_eq!(second, "client-a-note-2");
+        roll.set_id_prefix("client-b-note");
+        assert_eq!(roll.insert_note(64, 960, 240, 100), "client-b-note-3");
+    }
+
+    #[test]
+    fn note_text_edit_is_undoable_and_broadcast() {
+        let mut roll = PianoRoll::new(vec![note("a", 60, 0)]);
+        assert!(roll.set_note_text("a", "la", "l a", "vibrato"));
+        let edited = roll.note("a").unwrap();
+        assert_eq!(edited.lyric, "la");
+        assert_eq!(edited.phoneme, "l a");
+        assert_eq!(edited.technique, "vibrato");
+        assert_eq!(roll.history_len(), 1);
+        let changes = roll.drain_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].after.as_ref().unwrap().lyric, "la");
+        assert!(roll.undo());
+        assert_eq!(roll.note("a").unwrap().lyric, "");
     }
 }

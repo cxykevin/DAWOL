@@ -118,6 +118,12 @@ pub fn paint_piano_roll(
         }
     }
 
+    if let Some(rect) = roll.marquee_rect(clip) {
+        let rect = Rect::new(rect[0], rect[1], rect[2], rect[3]);
+        fill(list, rect, Color::rgba(0xe0, 0x7a, 0x5f, 36));
+        outline(list, rect, 1.0, ACCENT);
+    }
+
     paint_velocity(roll, panel, clip, list);
     paint_status_hint(roll, panel, list);
 }
@@ -247,7 +253,8 @@ fn paint_status_hint(roll: &PianoRoll, panel: Rect, list: &mut PaintList) {
         panel.x + KEY_WIDTH + 8.0,
         y,
         &format!(
-            "P 返回 · 拖动/边缘修改 · Alt 复制 · Ctrl+C/V · G 吸附 {} · Ctrl+Z 撤销",
+            "P 返回 · V 工具 {} · 双击编辑文本 · 滚轮上下 · Alt 复制 · G 吸附 {}",
+            roll.tool.label(),
             roll.snap_label()
         ),
         10.0,
