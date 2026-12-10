@@ -25,8 +25,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod editor;
 pub mod index;
+pub mod lod;
+pub mod midi;
 pub mod viewport;
 
+pub use editor::{
+    Change, DragKind, NoteHit, PianoRoll, SnapConfig, SnapGrid, DEFAULT_PITCH_TOP,
+    DEFAULT_ROW_HEIGHT, DEFAULT_VELOCITY, MAX_TICK,
+};
 pub use index::NoteIndex;
+pub use lod::{
+    build_instances, note_rect, Lod, NoteInstance, FLAG_HOVERED, FLAG_OVERLAY, FLAG_SELECTED,
+};
+pub use midi::{parse_smf, write_smf, MidiError};
 pub use viewport::Viewport;

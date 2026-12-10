@@ -76,6 +76,25 @@ pub enum NoteOp {
     Delete { note_id: String, logical_clock: u64 },
 }
 
+impl NoteOp {
+    #[must_use]
+    pub fn logical_clock(&self) -> u64 {
+        match self {
+            Self::Upsert { logical_clock, .. } | Self::Delete { logical_clock, .. } => {
+                *logical_clock
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn note_id(&self) -> &str {
+        match self {
+            Self::Upsert { note, .. } => &note.id,
+            Self::Delete { note_id, .. } => note_id,
+        }
+    }
+}
+
 /// In-memory note document with tombstones.  Deletion wins when the tombstone
 /// clock is at least the note clock; otherwise the newer edit wins.
 #[derive(Debug, Clone, Default)]
@@ -91,6 +110,54 @@ impl CollabDoc {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Builds an initial replica from a note snapshot.  Snapshot notes start
+    /// at clock zero; the first edit or deletion gets clock one.
+    #[must_use]
+    pub fn from_notes(notes: &[Note]) -> Self {
+        let mut doc = Self::new();
+        for note in notes {
+            doc.notes.insert(note.id.clone(), note.clone());
+            doc.clocks.insert(note.id.clone(), 0);
+        }
+        doc
+    }
+
+    /// Applies an operation received from a peer.  It observes the author's
+    /// clock and uses the same rank/tombstone rules as [`Self::merge`], so the
+    /// result is independent of message order.
+    pub fn apply_remote(&mut self, client_id: &str, op: &NoteOp) {
+        let clock = op.logical_clock();
+        self.version.observe(client_id, clock);
+        match op {
+            NoteOp::Upsert { note, .. } => {
+                let note_id = &note.id;
+                let local_clock = self.clocks.get(note_id).copied().unwrap_or(0);
+                let local_note = self.notes.get(note_id);
+                let take = match local_note {
+                    None => true,
+                    Some(local) => (clock, note_rank(note)) > (local_clock, note_rank(local)),
+                };
+                let blocked = self
+                    .tombstones
+                    .get(note_id)
+                    .is_some_and(|tombstone| *tombstone >= clock);
+                if take && !blocked {
+                    self.notes.insert(note_id.clone(), note.clone());
+                    self.clocks.insert(note_id.clone(), clock);
+                }
+            }
+            NoteOp::Delete { note_id, .. } => {
+                let local = self.tombstones.get(note_id).copied().unwrap_or(0);
+                let tombstone = local.max(clock);
+                self.tombstones.insert(note_id.clone(), tombstone);
+                if self.clocks.get(note_id).copied().unwrap_or(0) <= tombstone {
+                    self.notes.remove(note_id);
+                    self.clocks.insert(note_id.clone(), tombstone);
+                }
+            }
+        }
     }
 
     /// Applies an operation authored by `client_id` and advances the vector.
@@ -133,19 +200,32 @@ impl CollabDoc {
     }
 
     /// Merges another replica into this one.
+    ///
+    /// Concurrent edits at the same logical clock are ordered by a stable
+    /// note rank, so both replicas choose the same winner regardless of merge
+    /// direction.  Tombstones win ties against notes.
     pub fn merge(&mut self, other: &Self) {
         self.version.merge(&other.version);
         for (note_id, note) in &other.notes {
             let local_clock = self.clocks.get(note_id).copied().unwrap_or(0);
             let remote_clock = other.clocks.get(note_id).copied().unwrap_or(0);
-            if remote_clock > local_clock {
+            let local_note = self.notes.get(note_id);
+            let take = match local_note {
+                None => true,
+                Some(local) => (remote_clock, note_rank(note)) > (local_clock, note_rank(local)),
+            };
+            let blocked = self
+                .tombstones
+                .get(note_id)
+                .is_some_and(|tombstone| *tombstone >= remote_clock);
+            if take && !blocked {
                 self.notes.insert(note_id.clone(), note.clone());
                 self.clocks.insert(note_id.clone(), remote_clock);
             }
         }
         for (note_id, clock) in &other.tombstones {
             let local = self.tombstones.get(note_id).copied().unwrap_or(0);
-            if *clock > local {
+            if *clock >= local {
                 self.tombstones.insert(note_id.clone(), *clock);
                 self.notes.remove(note_id);
                 self.clocks.insert(note_id.clone(), *clock);
@@ -188,6 +268,10 @@ impl CollabDoc {
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
     }
+}
+
+fn note_rank(note: &Note) -> (u64, u8, u64, u8) {
+    (note.tick, note.pitch, note.dur, note.velocity)
 }
 
 /// Error type for the M0 collaboration primitives.
@@ -289,6 +373,141 @@ mod tests {
         assert_eq!(a.len(), 2);
         assert_eq!(b.len(), 2);
         assert_eq!(a.notes(), b.notes());
+    }
+
+    #[test]
+    fn remote_ops_converge_in_any_order_and_delete_wins_ties() {
+        let initial = vec![note("n1", 80)];
+        let mut a = CollabDoc::from_notes(&initial);
+        let mut b = CollabDoc::from_notes(&initial);
+        assert_eq!(a.len(), 1);
+
+        let upsert = a.apply_local(
+            "a",
+            NoteOp::Upsert {
+                note: Note::new("n1", 60, 480, 240, 110),
+                logical_clock: 0,
+            },
+        );
+        let delete = b.apply_local(
+            "b",
+            NoteOp::Delete {
+                note_id: "n1".to_string(),
+                logical_clock: 0,
+            },
+        );
+        a.apply_remote("b", &delete);
+        b.apply_remote("a", &upsert);
+        assert!(a.note("n1").is_none());
+        assert!(b.note("n1").is_none());
+        assert_eq!(a.notes(), b.notes());
+        assert_eq!(a.tombstones(), b.tombstones());
+    }
+
+    #[test]
+    fn remote_move_ops_pick_same_winner() {
+        let mut a = CollabDoc::from_notes(&[note("n1", 80)]);
+        let mut b = CollabDoc::from_notes(&[note("n1", 80)]);
+        let left = a.apply_local(
+            "a",
+            NoteOp::Upsert {
+                note: Note::new("n1", 60, 480, 240, 80),
+                logical_clock: 0,
+            },
+        );
+        let right = b.apply_local(
+            "b",
+            NoteOp::Upsert {
+                note: Note::new("n1", 60, 960, 240, 80),
+                logical_clock: 0,
+            },
+        );
+        a.apply_remote("b", &right);
+        b.apply_remote("a", &left);
+        assert_eq!(a.notes(), b.notes());
+        assert_eq!(a.note("n1").unwrap().tick, 960);
+    }
+
+    #[test]
+    fn concurrent_moves_converge_with_stable_rank() {
+        let mut a = CollabDoc::new();
+        let mut b = CollabDoc::new();
+        let initial = note("n1", 80);
+        a.apply_local(
+            "a",
+            NoteOp::Upsert {
+                note: initial.clone(),
+                logical_clock: 1,
+            },
+        );
+        b.apply_local(
+            "b",
+            NoteOp::Upsert {
+                note: initial,
+                logical_clock: 1,
+            },
+        );
+        a.apply_local(
+            "a",
+            NoteOp::Upsert {
+                note: Note::new("n1", 60, 480, 240, 80),
+                logical_clock: 2,
+            },
+        );
+        b.apply_local(
+            "b",
+            NoteOp::Upsert {
+                note: Note::new("n1", 60, 960, 240, 80),
+                logical_clock: 2,
+            },
+        );
+        let a2 = a.clone();
+        let b2 = b.clone();
+        a.merge(&b2);
+        b.merge(&a2);
+        assert_eq!(a.notes(), b.notes());
+        assert_eq!(a.note("n1").unwrap().tick, 960);
+    }
+
+    #[test]
+    fn concurrent_delete_beats_same_clock_edit() {
+        let mut a = CollabDoc::new();
+        let mut b = CollabDoc::new();
+        let initial = note("n1", 80);
+        a.apply_local(
+            "a",
+            NoteOp::Upsert {
+                note: initial.clone(),
+                logical_clock: 1,
+            },
+        );
+        b.apply_local(
+            "b",
+            NoteOp::Upsert {
+                note: initial,
+                logical_clock: 1,
+            },
+        );
+        a.apply_local(
+            "a",
+            NoteOp::Delete {
+                note_id: "n1".to_string(),
+                logical_clock: 2,
+            },
+        );
+        b.apply_local(
+            "b",
+            NoteOp::Upsert {
+                note: Note::new("n1", 60, 480, 240, 80),
+                logical_clock: 2,
+            },
+        );
+        let a2 = a.clone();
+        let b2 = b.clone();
+        a.merge(&b2);
+        b.merge(&a2);
+        assert!(a.note("n1").is_none());
+        assert!(b.note("n1").is_none());
     }
 
     #[test]

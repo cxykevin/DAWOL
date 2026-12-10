@@ -2,7 +2,7 @@
 
 [package]
 name = "daw-pianoroll"
-description = "Pitch-bucketed note index and tick viewport math for the DAWOL piano roll"
+description = "Note index, LOD, editing, collaboration hooks and MIDI I/O for the DAWOL piano roll"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

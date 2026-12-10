@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod pianoroll;
 mod storage;
 
 use std::cell::RefCell;
@@ -21,8 +22,10 @@ use web_sys::{
     MessageEvent, PointerEvent,
 };
 
-use daw_collab_ui::{CollabView, ConnectionState, PeerColor, PeerPresence};
-use daw_model::{Project, PPQ};
+use daw_collab::{CollabDoc, NoteOp};
+use daw_collab_ui::{CollabView, ConnectionState, PeerColor, PeerPresence, Selection};
+use daw_model::{Note, Project, PPQ};
+use daw_pianoroll::{PianoRoll, Viewport as RollViewport};
 use daw_storage::ProjectRepo;
 use daw_ui::{
     paint_shell, ClipRow, Color, KeyModifiers, PaintCmd, PaintList, Point, Rect, ShellEffect,
@@ -81,6 +84,15 @@ fn now_ms() -> f64 {
     js_sys::Date::now()
 }
 
+#[derive(Debug)]
+struct RemoteOp {
+    client_id: String,
+    clip_id: String,
+    op: NoteOp,
+}
+
+type RemoteQueue = Rc<RefCell<Vec<RemoteOp>>>;
+
 struct App {
     window: web_sys::Window,
     canvas: HtmlCanvasElement,
@@ -96,9 +108,16 @@ struct App {
     last_presence_ms: f64,
     live: HtmlElement,
     announced: String,
+    piano_roll: PianoRoll,
+    piano_open: bool,
+    piano_clip: Option<(String, String)>,
+    collab_doc: CollabDoc,
+    collab_clip: Option<String>,
+    pending_remote_ops: RemoteQueue,
     key_cb: Option<Closure<dyn FnMut(KeyboardEvent)>>,
     pointer_down_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
     pointer_move_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
+    pointer_up_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
     resize_cb: Option<Closure<dyn FnMut()>>,
     tick_cb: Option<Closure<dyn FnMut()>>,
     #[allow(dead_code)]
@@ -123,14 +142,26 @@ impl App {
             collab.borrow_mut().set_connection(ConnectionState::Online);
         }
 
+        let pending_remote_ops: RemoteQueue = Rc::new(RefCell::new(Vec::new()));
         let presence_cb = channel.as_ref().map(|channel| {
             let collab = collab.clone();
             let local = client_id.clone();
+            let remote_ops = pending_remote_ops.clone();
             let callback = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
                 let Some(text) = event.data().as_string() else {
                     return;
                 };
-                if let Some(peer) = parse_presence(&text) {
+                if text.starts_with('[') {
+                    if let Some((client_id, clip_id, op)) = parse_note_op(&text) {
+                        if client_id != local {
+                            remote_ops.borrow_mut().push(RemoteOp {
+                                client_id,
+                                clip_id,
+                                op,
+                            });
+                        }
+                    }
+                } else if let Some(peer) = parse_presence(&text) {
                     if peer.client_id != local {
                         collab.borrow_mut().upsert_peer(peer, now_ms() as u64);
                     }
@@ -171,9 +202,16 @@ impl App {
             last_presence_ms: 0.0,
             live,
             announced: String::new(),
+            piano_roll: PianoRoll::default(),
+            piano_open: false,
+            piano_clip: None,
+            collab_doc: CollabDoc::new(),
+            collab_clip: None,
+            pending_remote_ops,
             key_cb: None,
             pointer_down_cb: None,
             pointer_move_cb: None,
+            pointer_up_cb: None,
             resize_cb: None,
             tick_cb: None,
             presence_cb,
@@ -207,6 +245,126 @@ impl App {
         self.project = project;
         self.project_etag = etag;
         self.shell.set_status(status);
+        if self.piano_open {
+            self.reload_piano();
+        }
+    }
+
+    fn selected_clip(&self) -> Option<(String, String)> {
+        let index = self.shell.selected_track.unwrap_or(0);
+        let track = self.project.tracks.get(index)?;
+        let clip = track.clips.first()?;
+        Some((track.id.clone(), clip.id.clone()))
+    }
+
+    fn clip_notes(&self, track_id: &str, clip_id: &str) -> Option<Vec<Note>> {
+        self.project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)?
+            .clips
+            .iter()
+            .find(|clip| clip.id == clip_id)
+            .map(|clip| clip.notes.clone())
+    }
+
+    fn piano_panel(&self) -> Rect {
+        let layout = self.shell.layout;
+        Rect::new(
+            layout.track_headers.x,
+            layout.track_headers.y,
+            layout.viewport.w,
+            layout.timeline.h,
+        )
+    }
+
+    fn sync_piano_layout(&mut self) {
+        let panel = self.piano_panel();
+        let clip = pianoroll::note_clip(panel);
+        self.piano_roll
+            .set_viewport(RollViewport::with_origin(0.25, 0.0, f64::from(clip[0])));
+    }
+
+    fn toggle_piano(&mut self) {
+        if self.piano_open {
+            self.piano_open = false;
+            self.piano_clip = None;
+            self.collab_clip = None;
+            self.shell.set_status("已关闭钢琴卷帘");
+            return;
+        }
+        let Some((track_id, clip_id)) = self.selected_clip() else {
+            self.shell.set_status("没有可编辑的 MIDI 片段");
+            return;
+        };
+        let Some(notes) = self.clip_notes(&track_id, &clip_id) else {
+            self.shell.set_status("片段不存在");
+            return;
+        };
+        let key = format!("{track_id}/{clip_id}");
+        if self.collab_clip.as_deref() != Some(key.as_str()) {
+            self.collab_doc = CollabDoc::from_notes(&notes);
+            self.collab_clip = Some(key);
+        }
+        self.piano_roll.set_notes(notes);
+        self.piano_roll.set_pitch_top(60);
+        self.piano_roll.row_height = 14.0;
+        self.piano_clip = Some((track_id, clip_id));
+        self.piano_open = true;
+        self.sync_piano_layout();
+        self.shell.set_status("钢琴卷帘：拖动编辑，P 返回");
+    }
+
+    fn reload_piano(&mut self) {
+        let Some((track_id, clip_id)) = self.piano_clip.clone() else {
+            self.piano_open = false;
+            return;
+        };
+        match self.clip_notes(&track_id, &clip_id) {
+            Some(notes) => {
+                let key = format!("{track_id}/{clip_id}");
+                self.collab_doc = CollabDoc::from_notes(&notes);
+                self.collab_clip = Some(key);
+                self.piano_roll.set_notes(notes);
+                self.sync_piano_layout();
+            }
+            None => {
+                self.piano_open = false;
+                self.piano_clip = None;
+                self.collab_clip = None;
+            }
+        }
+    }
+
+    fn sync_piano_to_project(&mut self) {
+        let Some((track_id, clip_id)) = self.piano_clip.clone() else {
+            return;
+        };
+        if let Some(track) = self
+            .project
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
+        {
+            if let Some(clip) = track.clips.iter_mut().find(|clip| clip.id == clip_id) {
+                clip.notes = self.piano_roll.notes().to_vec();
+            }
+        }
+    }
+
+    fn remote_selections(&self) -> Vec<(Color, Vec<String>)> {
+        let now = now_ms() as u64;
+        let view = self.collab.borrow();
+        view.remote_peers(now)
+            .into_iter()
+            .filter(|peer| !peer.selection.note_ids.is_empty())
+            .map(|peer| {
+                (
+                    Color::rgb(peer.color.r, peer.color.g, peer.color.b),
+                    peer.selection.note_ids.clone(),
+                )
+            })
+            .collect()
     }
 
     fn resize_canvas(&mut self) -> Result<(), JsValue> {
@@ -233,6 +391,9 @@ impl App {
         self.canvas.set_attribute("tabindex", "0")?;
         self.context.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0)?;
         self.shell.layout = ShellLayout::new(width as f32, height as f32);
+        if self.piano_open {
+            self.sync_piano_layout();
+        }
         Ok(())
     }
 
@@ -241,6 +402,7 @@ impl App {
         let elapsed = ((now - self.last_tick_ms) / 1000.0) as f32;
         self.last_tick_ms = now;
         self.shell.transport.advance(elapsed, PPQ);
+        self.apply_remote_ops();
         let now_u64 = now as u64;
         self.collab.borrow_mut().prune_expired(now_u64);
         if let Err(error) = self.render() {
@@ -251,6 +413,10 @@ impl App {
     fn render(&mut self) -> Result<(), JsValue> {
         let mut list = PaintList::new();
         paint_shell(&self.shell, &mut list, PPQ);
+        if self.piano_open && self.shell.dialog.is_none() {
+            let remote = self.remote_selections();
+            pianoroll::paint_piano_roll(&self.piano_roll, self.piano_panel(), &mut list, &remote);
+        }
         self.paint_presence(&mut list);
         self.draw(&list)?;
         self.update_a11y()
@@ -303,6 +469,9 @@ impl App {
                 Color::BLACK,
             ));
             avatar_x += 24.0;
+        }
+        if self.piano_open {
+            return;
         }
         drop(view);
 
@@ -404,6 +573,9 @@ impl App {
     }
 
     fn on_key(&mut self, key: &str, modifiers: KeyModifiers) {
+        if self.handle_piano_key(key, modifiers) {
+            return;
+        }
         let effect = self.shell.handle_key(key, modifiers);
         self.handle_effect(effect);
         if let Err(error) = self.render() {
@@ -411,18 +583,262 @@ impl App {
         }
     }
 
-    fn on_pointer_down(&mut self, pos: Point) {
-        let effect = self.shell.pointer_down(pos);
-        self.handle_effect(effect);
+    /// Returns true when the key was consumed by the piano roll.
+    fn handle_piano_key(&mut self, key: &str, modifiers: KeyModifiers) -> bool {
+        if !modifiers.command() && key.eq_ignore_ascii_case("p") {
+            self.toggle_piano();
+            self.render_now();
+            return true;
+        }
+        if !self.piano_open || self.shell.dialog.is_some() {
+            return false;
+        }
+        if key == "Escape" {
+            self.toggle_piano();
+            self.render_now();
+            return true;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("c") {
+            let count = self.piano_roll.copy_selected();
+            self.shell.set_status(format!("已复制 {count} 音符"));
+            self.render_now();
+            return true;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("v") {
+            let at = self.shell.transport.position_ticks;
+            let count = self.piano_roll.paste(Some(at));
+            if count > 0 {
+                self.after_piano_edit("粘贴");
+            } else {
+                self.shell.set_status("没有可粘贴的音符");
+                self.render_now();
+            }
+            return true;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("a") {
+            self.piano_roll.select_all();
+            self.set_piano_selection_status();
+            let tick = self.shell.transport.position_ticks;
+            self.last_presence_ms = 0.0;
+            self.broadcast_cursor(tick);
+            self.render_now();
+            return true;
+        }
+        if !modifiers.command() && key.eq_ignore_ascii_case("g") {
+            let grid = self.piano_roll.cycle_snap();
+            self.shell.set_status(format!("吸附 {}", grid.label()));
+            self.render_now();
+            return true;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("z") {
+            let changed = if modifiers.shift {
+                self.piano_roll.redo()
+            } else {
+                self.piano_roll.undo()
+            };
+            if changed {
+                self.after_piano_edit(if modifiers.shift { "重做" } else { "撤销" });
+            }
+            self.render_now();
+            return true;
+        }
+        if key == "Delete" || key == "Backspace" {
+            let count = self.piano_roll.delete_selected();
+            if count > 0 {
+                self.after_piano_edit("删除");
+            }
+            self.render_now();
+            return true;
+        }
+        if key == "[" || key == "]" {
+            let current = self
+                .piano_roll
+                .selected_notes()
+                .first()
+                .map_or(100, |note| note.velocity);
+            let next = if key == "]" {
+                current.saturating_add(5).min(127)
+            } else {
+                current.saturating_sub(5).max(1)
+            };
+            if self.piano_roll.set_velocity_selected(next) {
+                self.after_piano_edit("改力度");
+            }
+            self.render_now();
+            return true;
+        }
+        if matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown") {
+            let (dt, dp) = match key {
+                "ArrowLeft" => (-120, 0),
+                "ArrowRight" => (120, 0),
+                "ArrowUp" => (0, 1),
+                _ => (0, -1),
+            };
+            if self.piano_roll.move_selected(dt, dp) {
+                self.after_piano_edit("移动");
+            }
+            self.render_now();
+            return true;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("s") {
+            self.sync_piano_to_project();
+        }
+        false
+    }
+
+    fn after_piano_edit(&mut self, action: &str) {
+        self.sync_piano_to_project();
+        self.broadcast_local_changes();
+        self.shell.set_status(format!(
+            "已{action} · {} 音符",
+            self.piano_roll.notes().len()
+        ));
+        let tick = self.shell.transport.position_ticks;
+        self.last_presence_ms = 0.0;
+        self.broadcast_cursor(tick);
+    }
+
+    fn broadcast_local_changes(&mut self) {
+        let Some((track_id, clip_id)) = self.piano_clip.clone() else {
+            return;
+        };
+        let clip_key = format!("{track_id}/{clip_id}");
+        let changes = self.piano_roll.drain_changes();
+        for change in changes {
+            let op = match (change.before, change.after) {
+                (_, Some(note)) => NoteOp::Upsert {
+                    note,
+                    logical_clock: 0,
+                },
+                (Some(note), None) => NoteOp::Delete {
+                    note_id: note.id,
+                    logical_clock: 0,
+                },
+                (None, None) => continue,
+            };
+            let op = self.collab_doc.apply_local(&self.client_id, op);
+            if let Some(channel) = &self.channel {
+                let message =
+                    serde_json::to_string(&(self.client_id.clone(), clip_key.clone(), op))
+                        .unwrap_or_default();
+                if !message.is_empty() {
+                    let _ = channel.post_message(&JsValue::from_str(&message));
+                }
+            }
+        }
+    }
+
+    fn apply_remote_ops(&mut self) {
+        let mut queue = self.pending_remote_ops.borrow_mut();
+        let ops: Vec<RemoteOp> = queue.drain(..).collect();
+        drop(queue);
+        let Some((track_id, clip_id)) = self.piano_clip.clone() else {
+            return;
+        };
+        let clip_key = format!("{track_id}/{clip_id}");
+        let mut applied = 0;
+        for remote in ops {
+            if !self.piano_open || remote.clip_id != clip_key {
+                continue;
+            }
+            self.collab_doc.apply_remote(&remote.client_id, &remote.op);
+            let note_id = remote.op.note_id().to_string();
+            match self.collab_doc.note(&note_id).cloned() {
+                Some(note) => {
+                    if self.piano_roll.apply_remote(note) {
+                        applied += 1;
+                    }
+                }
+                None => {
+                    if self.piano_roll.remove_remote(&note_id) {
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        if applied > 0 {
+            self.sync_piano_to_project();
+            self.shell.set_status(format!(
+                "已同步远端编辑 · {} 音符",
+                self.piano_roll.notes().len()
+            ));
+        }
+    }
+
+    fn set_piano_selection_status(&mut self) {
+        let count = self.piano_roll.selected_notes().len();
+        let status = if count == 0 {
+            "未选中音符".to_string()
+        } else {
+            format!("已选中 {count} 音符")
+        };
+        self.shell.set_status(status);
+    }
+
+    fn render_now(&mut self) {
         if let Err(error) = self.render() {
             web_sys::console::error_1(&error);
         }
     }
 
-    fn on_pointer_move(&mut self, pos: Point) {
+    fn on_pointer_down(&mut self, pos: Point, alt: bool) {
+        if self.piano_open && self.shell.dialog.is_none() && self.piano_panel().contains(pos) {
+            let panel = self.piano_panel();
+            let clip = pianoroll::note_clip(panel);
+            if pos.x >= clip[0] && pos.x < clip[2] && pos.y >= clip[1] && pos.y < clip[3] {
+                let y = f64::from(pos.y - clip[1]);
+                if self.piano_roll.begin_drag(pos.x, y, alt, alt).is_some() {
+                    self.shell.set_status("拖动编辑中");
+                    self.render_now();
+                    return;
+                }
+            }
+        }
+        let effect = self.shell.pointer_down(pos);
+        self.handle_effect(effect);
+        self.render_now();
+    }
+
+    fn on_pointer_move(&mut self, pos: Point, alt: bool) {
+        if self.piano_open && self.shell.dialog.is_none() {
+            let panel = self.piano_panel();
+            let clip = pianoroll::note_clip(panel);
+            if self.piano_roll.draft_kind().is_some() {
+                let y = f64::from(pos.y - clip[1]);
+                self.piano_roll.update_drag(pos.x, y, alt, PPQ);
+                self.render_now();
+                return;
+            }
+            if pos.x >= clip[0] && pos.x < clip[2] && pos.y >= clip[1] && pos.y < clip[3] {
+                let hovered = self
+                    .piano_roll
+                    .hit(pos.x, f64::from(pos.y - clip[1]))
+                    .map(|hit| hit.note_id);
+                if hovered != self.piano_roll.hovered {
+                    self.piano_roll.hovered = hovered;
+                    self.render_now();
+                }
+                return;
+            }
+        }
         if self.shell.hit(pos) == Some(ShellHit::Timeline) {
             let tick = self.shell.transport.scale.tick(&self.shell.layout, pos.x);
             self.broadcast_cursor(tick);
+        }
+    }
+
+    fn on_pointer_up(&mut self) {
+        if self.piano_open && self.piano_roll.draft_kind().is_some() {
+            let changed = self.piano_roll.commit_drag();
+            if changed > 0 {
+                self.after_piano_edit("编辑");
+            } else {
+                self.set_piano_selection_status();
+                let tick = self.shell.transport.position_ticks;
+                self.last_presence_ms = 0.0;
+                self.broadcast_cursor(tick);
+            }
+            self.render_now();
         }
     }
 
@@ -474,7 +890,25 @@ impl App {
         }
         self.last_presence_ms = now;
         if let Some(channel) = &self.channel {
-            let message = format!("{}|我|#e07a5f|{}|60", self.client_id, tick);
+            let selection = self
+                .piano_roll
+                .selection
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",");
+            let pitch = self
+                .piano_roll
+                .selection
+                .first()
+                .and_then(|id| self.piano_roll.note(id).map(|note| note.pitch));
+            let message = format!(
+                "{}|我|#e07a5f|{}|{}|{}",
+                self.client_id,
+                tick,
+                pitch.unwrap_or(60),
+                selection
+            );
             let _ = channel.post_message(&JsValue::from_str(&message));
         }
     }
@@ -506,7 +940,8 @@ impl App {
         let down_cb = Closure::<dyn FnMut(PointerEvent)>::new(move |event: PointerEvent| {
             event.prevent_default();
             let pos = pointer_pos(&event, &down_app.borrow().canvas);
-            down_app.borrow_mut().on_pointer_down(pos);
+            let alt = event.alt_key();
+            down_app.borrow_mut().on_pointer_down(pos, alt);
         });
         app.borrow()
             .canvas
@@ -516,12 +951,22 @@ impl App {
         let move_app = app.clone();
         let move_cb = Closure::<dyn FnMut(PointerEvent)>::new(move |event: PointerEvent| {
             let pos = pointer_pos(&event, &move_app.borrow().canvas);
-            move_app.borrow_mut().on_pointer_move(pos);
+            let alt = event.alt_key();
+            move_app.borrow_mut().on_pointer_move(pos, alt);
         });
         app.borrow()
             .canvas
             .add_event_listener_with_callback("pointermove", move_cb.as_ref().unchecked_ref())?;
         app.borrow_mut().pointer_move_cb = Some(move_cb);
+
+        let up_app = app.clone();
+        let up_cb = Closure::<dyn FnMut(PointerEvent)>::new(move |_event: PointerEvent| {
+            up_app.borrow_mut().on_pointer_up();
+        });
+        app.borrow()
+            .canvas
+            .add_event_listener_with_callback("pointerup", up_cb.as_ref().unchecked_ref())?;
+        app.borrow_mut().pointer_up_cb = Some(up_cb);
 
         let resize_app = app.clone();
         let resize_cb = Closure::<dyn FnMut()>::new(move || {
@@ -556,8 +1001,26 @@ impl App {
 fn is_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     matches!(
         key,
-        " " | "Home" | "Escape" | "Tab" | "Enter" | "?" | "F1" | "ArrowLeft" | "ArrowRight"
-    ) || (modifiers.command() && (key.eq_ignore_ascii_case("s") || key.eq_ignore_ascii_case("o")))
+        " " | "Home"
+            | "Escape"
+            | "Tab"
+            | "Enter"
+            | "?"
+            | "F1"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "Delete"
+            | "Backspace"
+            | "["
+            | "]"
+            | "p"
+            | "P"
+    ) || (modifiers.command()
+        && (key.eq_ignore_ascii_case("s")
+            || key.eq_ignore_ascii_case("o")
+            || key.eq_ignore_ascii_case("z")))
 }
 
 fn pointer_pos(event: &PointerEvent, canvas: &HtmlCanvasElement) -> Point {
@@ -568,6 +1031,10 @@ fn pointer_pos(event: &PointerEvent, canvas: &HtmlCanvasElement) -> Point {
     )
 }
 
+fn parse_note_op(text: &str) -> Option<(String, String, NoteOp)> {
+    serde_json::from_str(text).ok()
+}
+
 fn parse_presence(text: &str) -> Option<PeerPresence> {
     let mut fields = text.split('|');
     let client_id = fields.next()?;
@@ -575,7 +1042,21 @@ fn parse_presence(text: &str) -> Option<PeerPresence> {
     let color = PeerColor::from_hex(fields.next()?)?;
     let tick = fields.next()?.parse().ok()?;
     let pitch = fields.next()?.parse().ok()?;
-    Some(PeerPresence::new(client_id, name, color).with_cursor(tick, pitch))
+    let mut presence = PeerPresence::new(client_id, name, color).with_cursor(tick, pitch);
+    if let Some(ids) = fields.next() {
+        let note_ids = ids
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if !note_ids.is_empty() {
+            presence = presence.with_selection(Selection {
+                note_ids,
+                clip_ids: Vec::new(),
+            });
+        }
+    }
+    Some(presence)
 }
 
 fn project_to_tracks(project: &Project) -> Vec<TrackRow> {

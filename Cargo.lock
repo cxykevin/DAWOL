@@ -65,6 +65,7 @@ dependencies = [
  "daw-storage",
  "daw-ui",
  "js-sys",
+ "serde_json",
  "wasm-bindgen",
  "web-sys",
 ]
