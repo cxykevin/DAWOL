@@ -9,12 +9,14 @@
 #![forbid(unsafe_code)]
 
 pub mod expr;
+pub mod runtime;
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 pub use expr::{bake, BakeContext, ExprError, ParsedExpression, DEFAULT_BAKE_STEP};
+pub use runtime::{ScriptAction, ScriptRuntime, ScriptState};
 
 /// Capability granted to a user script or MCP tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -162,6 +164,22 @@ pub enum ScriptError {
     InvalidHash(String),
     #[error("duplicate script id: {0}")]
     Duplicate(String),
+    #[error("script is disabled: {0}")]
+    Disabled(String),
+    #[error("script is already loaded in the runtime: {0}")]
+    DuplicateRuntime(String),
+    #[error("script source hash mismatch: expected {expected}, got {actual}")]
+    HashMismatch { expected: String, actual: String },
+    #[error("invalid script lifecycle transition: {0}")]
+    InvalidTransition(String),
+    #[error("unknown script: {0}")]
+    UnknownScript(String),
+    #[error("script is not running: {0}")]
+    NotRunning(String),
+    #[error("script is not subscribed to event: {0:?}")]
+    EventNotSubscribed(ScriptEvent),
+    #[error("script lacks permission: {0:?}")]
+    MissingPermission(Permission),
 }
 
 #[cfg(test)]
