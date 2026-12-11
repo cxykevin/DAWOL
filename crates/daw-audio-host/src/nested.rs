@@ -56,7 +56,12 @@ pub enum NestedError {
     DepthExceeded(usize),
     #[error("subproject graph exceeds {0} documents")]
     TooManyDocuments(usize),
+    #[error("placement loop count exceeds {0}")]
+    TooManyLoops(u32),
 }
+
+/// Safety cap for `Placement.loop_count`; keeps flattening bounded.
+const MAX_PLACEMENT_LOOPS: u32 = 64;
 
 /// Flattens all live subproject placements under `root`.
 ///
@@ -67,6 +72,8 @@ pub enum NestedError {
 /// - `Absolute` maps child ticks through child tempo seconds into parent ticks;
 /// - a placement clips its child material to `[offset, offset + length)`;
 /// - `mute` drops the placement and `gain_db` is applied to the child track;
+/// - `loop_count` adds that many repeats at `offset + k * length`; repeated
+///   placements get a `k/` id segment, and the count is capped at 64;
 /// - cycles, depth > 8 and more than 64 distinct documents are rejected;
 /// - assets from child documents are merged by hash.
 pub fn flatten_project(
@@ -129,6 +136,9 @@ fn expand_placements(
             cycle.push(placement.doc_id.clone());
             return Err(NestedError::Cycle(cycle));
         }
+        if placement.loop_count > MAX_PLACEMENT_LOOPS {
+            return Err(NestedError::TooManyLoops(MAX_PLACEMENT_LOOPS));
+        }
         let Some(child) = source.load(&placement.doc_id) else {
             return Err(NestedError::MissingDocument(placement.doc_id.clone()));
         };
@@ -143,40 +153,59 @@ fn expand_placements(
             }
         }
 
-        let child_prefix = format!("{prefix}{}/", placement.id);
-        let mut child_tracks = Vec::new();
-        expand_placements(
-            &child,
-            source,
-            &child_prefix,
-            next_depth,
-            visited,
-            document_count,
-            assets,
-            asset_hashes,
-            &mut child_tracks,
-        )?;
+        let repeats = placement.loop_count.saturating_add(1);
+        for repeat in 0..repeats {
+            let mut repeated = placement.clone();
+            repeated.offset = placement
+                .offset
+                .saturating_add(placement.length.saturating_mul(u64::from(repeat)));
+            // Keep the historical id shape for non-looping placements; add a
+            // repeat segment only when IDs would otherwise collide.
+            let child_prefix = if repeats == 1 {
+                format!("{prefix}{}/", placement.id)
+            } else {
+                format!("{prefix}{}/{repeat}/", placement.id)
+            };
+            let mut child_tracks = Vec::new();
+            expand_placements(
+                &child,
+                source,
+                &child_prefix,
+                next_depth,
+                visited,
+                document_count,
+                assets,
+                asset_hashes,
+                &mut child_tracks,
+            )?;
 
-        for mut track in child.tracks {
-            if track.track_type == daw_model::TrackType::Subproject {
-                continue;
-            }
-            track.id = format!("{child_prefix}{}", track.id);
-            track.gain_db = (track.gain_db + placement.gain_db).clamp(-96.0, 24.0);
-            let mut clips = Vec::new();
-            for clip in &track.clips {
-                if let Some(mapped) =
-                    map_clip(clip, placement, &parent.tempo, &child.tempo, &child_prefix)
-                {
-                    clips.push(mapped);
+            for track in &child.tracks {
+                if track.track_type == daw_model::TrackType::Subproject {
+                    continue;
+                }
+                let mut track = track.clone();
+                track.id = format!("{child_prefix}{}", track.id);
+                track.gain_db = (track.gain_db + repeated.gain_db).clamp(-96.0, 24.0);
+                let mut clips = Vec::new();
+                for clip in &track.clips {
+                    if let Some(mapped) =
+                        map_clip(clip, &repeated, &parent.tempo, &child.tempo, &child_prefix)
+                    {
+                        clips.push(mapped);
+                    }
+                }
+                track.clips = clips;
+                if !track.clips.is_empty() {
+                    tracks.push(track);
                 }
             }
-            track.clips = clips;
-            if !track.clips.is_empty() {
-                tracks.push(track);
+            for nested in &child_tracks {
+                let mapped = remap_nested_track(nested, &repeated, &parent.tempo, &child.tempo);
+                if !mapped.clips.is_empty() {
+                    tracks.push(mapped);
+                }
             }
         }
-        tracks.extend(child_tracks);
         visited.remove(&placement.doc_id);
     }
     Ok(())
@@ -235,6 +264,69 @@ fn map_clip(
         gain_db: clip.gain_db,
         notes,
         automation: clip.automation.clone(),
+    })
+}
+
+/// Maps a nested-expanded track from the child timeline into the parent
+/// timeline while preserving its already-prefixed ids.
+fn remap_nested_track(
+    track: &Track,
+    placement: &Placement,
+    parent_tempo: &daw_model::TempoMap,
+    child_tempo: &daw_model::TempoMap,
+) -> Track {
+    let mut mapped = track.clone();
+    mapped.gain_db = (track.gain_db + placement.gain_db).clamp(-96.0, 24.0);
+    mapped.clips = track
+        .clips
+        .iter()
+        .filter_map(|clip| remap_clip_times(clip, placement, parent_tempo, child_tempo))
+        .collect();
+    mapped
+}
+
+fn remap_clip_times(
+    clip: &Clip,
+    placement: &Placement,
+    parent_tempo: &daw_model::TempoMap,
+    child_tempo: &daw_model::TempoMap,
+) -> Option<Clip> {
+    let placement_end = placement.offset.saturating_add(placement.length);
+    let clip_start = map_tick(clip.start, placement, parent_tempo, child_tempo);
+    let clip_end = map_tick(
+        clip.start.saturating_add(clip.length),
+        placement,
+        parent_tempo,
+        child_tempo,
+    );
+    let start = clip_start.max(placement.offset);
+    let end = clip_end.min(placement_end);
+    if end <= start || placement.length == 0 {
+        return None;
+    }
+    let mut notes = Vec::new();
+    for note in &clip.notes {
+        let note_start = clip.start.saturating_add(note.tick);
+        let note_end = note_start
+            .saturating_add(note.dur)
+            .min(clip.start.saturating_add(clip.length));
+        let mapped_start = map_tick(note_start, placement, parent_tempo, child_tempo);
+        let mapped_end = map_tick(note_end, placement, parent_tempo, child_tempo);
+        let note_start = mapped_start.max(start);
+        let note_end = mapped_end.min(end);
+        if note_end <= note_start {
+            continue;
+        }
+        let mut mapped = note.clone();
+        mapped.tick = note_start.saturating_sub(start);
+        mapped.dur = note_end.saturating_sub(note_start);
+        notes.push(mapped);
+    }
+    Some(Clip {
+        start,
+        length: end.saturating_sub(start),
+        notes,
+        ..clip.clone()
     })
 }
 
@@ -406,5 +498,72 @@ mod tests {
             flatten_project(&cyclic, &source),
             Err(NestedError::Cycle(_))
         ));
+    }
+
+    #[test]
+    fn loop_count_repeats_child_with_shifted_offsets_and_unique_ids() {
+        let mut root = Project::new("root", "Root");
+        let mut looping = placement("pl", "child", 0, 1_920, TimeMode::Conform);
+        looping.loop_count = 2;
+        root.subprojects.push(looping);
+        let mut source = MapSource::new();
+        source.insert(child_project("child", 120.0));
+
+        let flattened = flatten_project(&root, &source).unwrap();
+        assert_eq!(flattened.tracks.len(), 3);
+        assert_eq!(flattened.tracks[0].id, "pl/0/child_trk");
+        assert_eq!(flattened.tracks[1].id, "pl/1/child_trk");
+        assert_eq!(flattened.tracks[2].id, "pl/2/child_trk");
+        assert_eq!(flattened.tracks[0].clips[0].start, 0);
+        assert_eq!(flattened.tracks[1].clips[0].start, 1_920);
+        assert_eq!(flattened.tracks[2].clips[0].start, 3_840);
+        assert_eq!(
+            flattened.tracks[1].clips[0].notes[0].id,
+            "pl/1/child_clip/n"
+        );
+        flattened.validate().unwrap();
+    }
+
+    #[test]
+    fn loop_count_above_cap_is_rejected() {
+        let mut root = Project::new("root", "Root");
+        let mut looping = placement("pl", "child", 0, 1_920, TimeMode::Conform);
+        looping.loop_count = MAX_PLACEMENT_LOOPS + 1;
+        root.subprojects.push(looping);
+        let mut source = MapSource::new();
+        source.insert(child_project("child", 120.0));
+        assert_eq!(
+            flatten_project(&root, &source).unwrap_err(),
+            NestedError::TooManyLoops(MAX_PLACEMENT_LOOPS)
+        );
+    }
+
+    #[test]
+    fn nested_tracks_are_offset_and_gained_by_each_parent_placement() {
+        let mut root = Project::new("root", "Root");
+        let mut outer = placement("pl1", "a", 960, 4_800, TimeMode::Conform);
+        outer.gain_db = 3.0;
+        root.subprojects.push(outer);
+
+        let mut middle = Project::new("a", "A");
+        middle.tempo = daw_model::TempoMap::new(120.0);
+        middle
+            .subprojects
+            .push(placement("pl2", "b", 0, 1_920, TimeMode::Conform));
+
+        let mut source = MapSource::new();
+        source.insert(middle);
+        source.insert(child_project("b", 120.0));
+
+        let flattened = flatten_project(&root, &source).unwrap();
+        assert_eq!(flattened.tracks.len(), 1);
+        assert_eq!(flattened.tracks[0].id, "pl1/pl2/child_trk");
+        assert_eq!(flattened.tracks[0].clips[0].start, 960);
+        assert_eq!(flattened.tracks[0].gain_db, 3.0);
+        assert_eq!(
+            flattened.tracks[0].clips[0].notes[0].id,
+            "pl1/pl2/child_clip/n"
+        );
+        flattened.validate().unwrap();
     }
 }
