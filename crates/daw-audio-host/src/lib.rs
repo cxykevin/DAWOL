@@ -8,9 +8,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod nested;
 pub mod render;
 
 pub use daw_dsp::sf2::{Sf2Bank, Sf2Error, Sf2Preset};
+pub use nested::{flatten_project, NestedError, ProjectSource};
 pub use render::{
     render_project, render_project_with_assets, AssetLibrary, AudioRender, RenderError,
     RenderOptions, RenderRange, CHANNELS, DEFAULT_MAX_SECONDS, DEFAULT_SAMPLE_RATE,

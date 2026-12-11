@@ -18,7 +18,7 @@ pub use graph::{detect_subproject_cycle, validate_graph};
 pub use project::{
     AssetKind, AssetRef, AutomationCurve, AutomationPoint, Clip, CompressorEffect, Effect,
     EqEffect, InstrumentRef, License, LimiterEffect, Master, Note, Placement, Project,
-    ProjectError, TimeMode, Track, TrackType,
+    ProjectError, TimeMode, Track, TrackType, MAX_SUBPROJECT_DEPTH, MAX_SUBPROJECT_NODES,
 };
 pub use tempo::{TempoMap, TempoSegment};
 
