@@ -51,6 +51,7 @@ func New(cfg Config) (http.Handler, error) {
 	mux.HandleFunc("GET /livez", s.handleLivez)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /source", s.handleSource)
+	mux.HandleFunc("POST /v1/mcp", s.handleMCP)
 	mux.Handle(dav.DefaultPrefix, dav.NewHandler(cfg.Root, dav.DefaultPrefix))
 	mux.HandleFunc("/", s.handleNotFound)
 

@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 DAWOL contributors
+
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const (
+	mcpMaxBody  = 1 << 20
+	mcpMaxFile  = 16 << 20
+	mcpReadOnly = "project:ro"
+)
+
+type mcpTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Scope       string          `json:"scope"`
+	InputSchema json.RawMessage `json:"inputSchema"`
+}
+
+var mcpTools = []mcpTool{
+	{
+		Name:        "project.list",
+		Description: "List projects visible to the caller.",
+		Scope:       mcpReadOnly,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+	},
+	{
+		Name:        "project.read",
+		Description: "Read a project export view at a given version vector.",
+		Scope:       mcpReadOnly,
+		InputSchema: json.RawMessage(`{"type":"object","required":["docId"],"properties":{"docId":{"type":"string"},"vv":{"type":"string"}},"additionalProperties":false}`),
+	},
+	{
+		Name:        "dav.list",
+		Description: "List a WebDAV collection.",
+		Scope:       "dav:ro",
+		InputSchema: json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"}},"additionalProperties":false}`),
+	},
+}
+
+type mcpRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type mcpCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, mcpMaxBody+1))
+	if err != nil || len(body) > mcpMaxBody {
+		writeJSON(w, http.StatusOK, mcpError(nil, -32600, "invalid request body"))
+		return
+	}
+	var request mcpRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		writeJSON(w, http.StatusOK, mcpError(nil, -32600, "invalid JSON-RPC request"))
+		return
+	}
+	id := decodeID(request.ID)
+	switch request.Method {
+	case "tools/list":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result":  map[string]any{"tools": mcpTools},
+		})
+	case "tools/call":
+		result := s.callMCP(r, request.Params, id)
+		writeJSON(w, http.StatusOK, result)
+	default:
+		writeJSON(w, http.StatusOK, mcpError(id, -32601, "method not found"))
+	}
+}
+
+func (s *server) callMCP(r *http.Request, raw json.RawMessage, id any) map[string]any {
+	var params mcpCallParams
+	if len(raw) == 0 || json.Unmarshal(raw, &params) != nil || strings.TrimSpace(params.Name) == "" {
+		return mcpError(id, -32602, "missing tool name")
+	}
+	spec, ok := mcpSpec(params.Name)
+	if !ok {
+		return mcpError(id, -32601, "unknown tool: "+params.Name)
+	}
+	if !mcpScopeAllowed(r.Header.Get("X-DAWOL-Scopes"), spec.Scope) {
+		s.cfg.Logger.Warn("mcp scope denied", "tool", spec.Name, "scope", spec.Scope)
+		return mcpError(id, -32001, "missing scope "+spec.Scope)
+	}
+	args := map[string]any{}
+	if len(params.Arguments) > 0 {
+		if err := json.Unmarshal(params.Arguments, &args); err != nil {
+			return mcpError(id, -32602, "arguments must be an object")
+		}
+	}
+	text, err := s.runMCPTool(spec.Name, args)
+	if err != nil {
+		s.cfg.Logger.Warn("mcp tool failed", "tool", spec.Name, "error", err)
+		return mcpError(id, -32603, err.Error())
+	}
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result": map[string]any{
+			"content": []map[string]string{{"type": "text", "text": text}},
+			"isError": false,
+		},
+	}
+}
+
+func (s *server) runMCPTool(name string, args map[string]any) (string, error) {
+	switch name {
+	case "project.list":
+		entries, err := os.ReadDir(filepath.Join(s.cfg.Root, "projects"))
+		if errors.Is(err, os.ErrNotExist) {
+			return "[]", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		ids := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(s.cfg.Root, "projects", entry.Name(), "project.json")); err == nil {
+				ids = append(ids, entry.Name())
+			}
+		}
+		sort.Strings(ids)
+		encoded, _ := json.Marshal(ids)
+		return string(encoded), nil
+	case "project.read":
+		docID, _ := args["docId"].(string)
+		if !safeDocID(docID) {
+			return "", errors.New("invalid docId")
+		}
+		full := filepath.Join(s.cfg.Root, "projects", docID, "project.json")
+		bytes, err := readLimited(full, mcpMaxFile)
+		if err != nil {
+			return "", err
+		}
+		return string(bytes), nil
+	case "dav.list":
+		rel, _ := args["path"].(string)
+		full, ok := safeJoin(s.cfg.Root, rel)
+		if !ok {
+			return "", errors.New("invalid path")
+		}
+		entries, err := os.ReadDir(full)
+		if err != nil {
+			return "", err
+		}
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		sort.Strings(names)
+		encoded, _ := json.Marshal(names)
+		return string(encoded), nil
+	default:
+		return "", errors.New("tool is not implemented")
+	}
+}
+
+func mcpSpec(name string) (mcpTool, bool) {
+	for _, tool := range mcpTools {
+		if tool.Name == name {
+			return tool, true
+		}
+	}
+	return mcpTool{}, false
+}
+
+func mcpScopeAllowed(header, scope string) bool {
+	for _, value := range strings.Split(header, ",") {
+		if strings.TrimSpace(value) == scope {
+			return true
+		}
+	}
+	return false
+}
+
+func safeDocID(docID string) bool {
+	return docID != "" &&
+		docID != "." &&
+		docID != ".." &&
+		!strings.ContainsAny(docID, `/\`) &&
+		!strings.Contains(docID, "..")
+}
+
+func safeJoin(root, rel string) (string, bool) {
+	rel = strings.TrimSpace(rel)
+	rel = strings.TrimPrefix(rel, "/")
+	cleaned := path.Clean(rel)
+	if cleaned == "." {
+		cleaned = ""
+	}
+	if strings.HasPrefix(cleaned, "..") || strings.Contains(cleaned, `\`) {
+		return "", false
+	}
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", false
+	}
+	full, err := filepath.Abs(filepath.Join(absoluteRoot, filepath.FromSlash(cleaned)))
+	if err != nil {
+		return "", false
+	}
+	if full != absoluteRoot && !strings.HasPrefix(full, absoluteRoot+string(os.PathSeparator)) {
+		return "", false
+	}
+	return full, true
+}
+
+func readLimited(name string, max int64) ([]byte, error) {
+	info, err := os.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("resource is a directory")
+	}
+	if info.Size() > max {
+		return nil, errors.New("resource exceeds MCP size limit")
+	}
+	return os.ReadFile(name)
+}
+
+func decodeID(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return nil
+	}
+	return value
+}
+
+func mcpError(id any, code int, message string) map[string]any {
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
+		},
+	}
+}

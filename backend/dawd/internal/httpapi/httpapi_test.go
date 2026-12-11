@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,15 +17,22 @@ import (
 	"github.com/cxykevin/dawol/backend/shared"
 )
 
-func newHandler(t *testing.T) http.Handler {
+func newHandlerRoot(t *testing.T) (http.Handler, string) {
 	t.Helper()
+	root := t.TempDir()
 	handler, err := httpapi.New(httpapi.Config{
-		Root:    t.TempDir(),
+		Root:    root,
 		Version: shared.NewVersionInfo("dawd"),
 	})
 	if err != nil {
 		t.Fatalf("httpapi.New: %v", err)
 	}
+	return handler, root
+}
+
+func newHandler(t *testing.T) http.Handler {
+	t.Helper()
+	handler, _ := newHandlerRoot(t)
 	return handler
 }
 
@@ -142,6 +150,80 @@ func TestPutPreconditions(t *testing.T) {
 	mustStatus(t, rec, http.StatusOK)
 	if got := rec.Body.String(); got != `{"name":"second"}` {
 		t.Fatalf("body = %q, want the accepted write", got)
+	}
+}
+
+func TestMcpToolsListAndProjectRead(t *testing.T) {
+	h, root := newHandlerRoot(t)
+	if err := os.MkdirAll(filepath.Join(root, "projects", "demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "projects", "demo", "project.json"),
+		[]byte(`{"id":"demo","name":"Demo"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := serve(h, http.MethodPost, "/v1/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), nil)
+	mustStatus(t, rec, http.StatusOK)
+	var listed struct {
+		Result struct {
+			Tools []struct {
+				Name  string `json:"name"`
+				Scope string `json:"scope"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	if len(listed.Result.Tools) != 3 {
+		t.Fatalf("tools = %d, want 3", len(listed.Result.Tools))
+	}
+
+	readPayload := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project.read","arguments":{"docId":"demo"}}}`
+	rec = serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(readPayload), nil)
+	var denied struct {
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &denied); err != nil {
+		t.Fatalf("decode denied: %v", err)
+	}
+	if denied.Error.Code != -32001 {
+		t.Fatalf("denied code = %d, want -32001; body: %s", denied.Error.Code, rec.Body.String())
+	}
+
+	rec = serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(readPayload),
+		map[string]string{"X-DAWOL-Scopes": "project:ro"})
+	var read struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &read); err != nil {
+		t.Fatalf("decode project.read: %v", err)
+	}
+	if len(read.Result.Content) != 1 || !strings.Contains(read.Result.Content[0].Text, `"Demo"`) {
+		t.Fatalf("project.read content = %#v; body: %s", read.Result.Content, rec.Body.String())
+	}
+
+	rec = serve(h, http.MethodPost, "/v1/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"project.read","arguments":{"docId":"../demo"}}}`),
+		map[string]string{"X-DAWOL-Scopes": "project:ro"})
+	var traversal struct {
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &traversal); err != nil {
+		t.Fatalf("decode traversal: %v", err)
+	}
+	if traversal.Error.Code != -32603 {
+		t.Fatalf("traversal code = %d, want -32603; body: %s", traversal.Error.Code, rec.Body.String())
 	}
 }
 
