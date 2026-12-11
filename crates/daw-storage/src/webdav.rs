@@ -11,7 +11,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use crate::{etag_for, StorageError, StorageProvider, WebDavPath};
+use daw_model::AssetRef;
+use sha2::{Digest, Sha256};
+
+use crate::{etag_for, RangeRequest, Sf2Source, StorageError, StorageProvider, WebDavPath};
 
 /// A transport-neutral WebDAV request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +140,41 @@ impl WebDavStorage {
     fn backend(method: &str, path: &str, status: u16) -> StorageError {
         StorageError::Backend(format!("{method} {path}: {status}"))
     }
+
+    /// Fetches an end-exclusive byte range with a WebDAV `Range` header.
+    ///
+    /// Servers may ignore `Range` and answer `200` with the whole object; that
+    /// response is sliced when it covers the requested range. A `206` body must
+    /// match the requested length exactly. `416` maps to `InvalidRange`.
+    pub fn fetch_range(&self, path: &str, range: RangeRequest) -> Result<Vec<u8>, StorageError> {
+        if range.start >= range.end {
+            return Err(StorageError::InvalidRange);
+        }
+        let full = self.full_path(path)?;
+        let request = DavRequest::new("GET", full)
+            .with_header("Range", &format!("bytes={}-{}", range.start, range.end - 1));
+        let response = self.send(request)?;
+        let expected = range.end - range.start;
+        match response.status {
+            206 => {
+                if response.body.len() == expected {
+                    Ok(response.body)
+                } else {
+                    Err(StorageError::InvalidRange)
+                }
+            }
+            200 => {
+                if response.body.len() >= range.end {
+                    Ok(response.body[range.start..range.end].to_vec())
+                } else {
+                    Err(StorageError::InvalidRange)
+                }
+            }
+            404 => Err(StorageError::NotFound(path.to_string())),
+            416 => Err(StorageError::InvalidRange),
+            status => Err(Self::backend("GET", path, status)),
+        }
+    }
 }
 
 impl StorageProvider for WebDavStorage {
@@ -258,6 +296,96 @@ impl StorageProvider for WebDavStorage {
     }
 }
 
+/// Sequential WebDAV range reader for a content-addressed SF2 asset.
+///
+/// `fetch_range` is append-only: callers first read a small header range, then
+/// continue from `downloaded()`. `finish` downloads the remaining bytes and
+/// verifies the declared SHA-256 before returning the full buffer. Random
+/// access is intentionally rejected so a caller cannot silently skip bytes.
+pub struct WebDavSf2Source {
+    storage: WebDavStorage,
+    path: String,
+    asset: AssetRef,
+    bytes: Vec<u8>,
+}
+
+impl WebDavSf2Source {
+    pub fn new(storage: WebDavStorage, path: &str, asset: AssetRef) -> Result<Self, StorageError> {
+        let path = path.trim_matches('/').to_string();
+        if path.is_empty() {
+            return Err(StorageError::InvalidPath(path));
+        }
+        // Validate the relative path through the same canonicalizer as writes.
+        let _ = storage.full_path(&path)?;
+        let capacity = usize::try_from(asset.bytes)
+            .unwrap_or(usize::MAX)
+            .min(16 * 1024 * 1024);
+        Ok(Self {
+            storage,
+            path,
+            asset,
+            bytes: Vec::with_capacity(capacity),
+        })
+    }
+
+    #[must_use]
+    pub fn downloaded(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn expected_len(&self) -> Result<usize, StorageError> {
+        usize::try_from(self.asset.bytes).map_err(|_| StorageError::InvalidRange)
+    }
+}
+
+impl Sf2Source for WebDavSf2Source {
+    fn asset_ref(&self) -> &AssetRef {
+        &self.asset
+    }
+
+    fn fetch_range(&mut self, range: RangeRequest) -> Result<Vec<u8>, StorageError> {
+        let expected = self.expected_len()?;
+        if range.start >= range.end || range.end > expected {
+            return Err(StorageError::InvalidRange);
+        }
+        if range.start < self.bytes.len() {
+            if range.end <= self.bytes.len() {
+                return Ok(self.bytes[range.start..range.end].to_vec());
+            }
+            return Err(StorageError::InvalidRange);
+        }
+        if range.start != self.bytes.len() {
+            return Err(StorageError::InvalidRange);
+        }
+        let chunk = self.storage.fetch_range(&self.path, range)?;
+        if chunk.len() != range.end - range.start {
+            return Err(StorageError::InvalidRange);
+        }
+        self.bytes.extend_from_slice(&chunk);
+        Ok(chunk)
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>, StorageError> {
+        let expected = self.expected_len()?;
+        if self.bytes.len() > expected {
+            return Err(StorageError::InvalidRange);
+        }
+        if self.bytes.len() < expected {
+            let range = RangeRequest::new(self.bytes.len(), expected);
+            let chunk = self.storage.fetch_range(&self.path, range)?;
+            if chunk.len() != expected - self.bytes.len() {
+                return Err(StorageError::InvalidRange);
+            }
+            self.bytes.extend_from_slice(&chunk);
+        }
+        let digest = Sha256::digest(&self.bytes);
+        if hex::encode(digest) != self.asset.sha256 {
+            return Err(StorageError::HashMismatch(self.asset.sha256));
+        }
+        Ok(self.bytes)
+    }
+}
+
 fn extract_hrefs(xml: &str) -> Vec<String> {
     let lower = xml.to_ascii_lowercase();
     let mut values = Vec::new();
@@ -334,6 +462,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::MemorySf2Source;
 
     #[derive(Default)]
     struct FakeDav {
@@ -341,6 +470,7 @@ mod tests {
         requests: Vec<DavRequest>,
         forced_status: Option<u16>,
         propfind_body: Option<String>,
+        ignore_range: bool,
     }
 
     impl DavTransport for FakeDav {
@@ -352,7 +482,25 @@ mod tests {
             let path = request.path.clone();
             match request.method.as_str() {
                 "GET" => match self.files.get(&path) {
-                    Some(bytes) => Ok(DavResponse::new(200).with_body(bytes.clone())),
+                    Some(bytes) => {
+                        if !self.ignore_range {
+                            if let Some(value) = request.header("Range") {
+                                let Some((start, end)) = parse_range(value) else {
+                                    return Ok(DavResponse::new(416));
+                                };
+                                if start >= end || end > bytes.len() {
+                                    return Ok(DavResponse::new(416));
+                                }
+                                return Ok(DavResponse::new(206)
+                                    .with_header(
+                                        "Content-Range",
+                                        &format!("bytes {start}-{}/{}", end - 1, bytes.len()),
+                                    )
+                                    .with_body(bytes[start..end].to_vec()));
+                            }
+                        }
+                        Ok(DavResponse::new(200).with_body(bytes.clone()))
+                    }
                     None => Ok(DavResponse::new(404)),
                 },
                 "PUT" => {
@@ -548,6 +696,102 @@ mod tests {
         ));
         assert!(matches!(
             storage.delete("projects/p/x"),
+            Err(StorageError::Backend(_))
+        ));
+    }
+
+    fn parse_range(value: &str) -> Option<(usize, usize)> {
+        let rest = value.trim().strip_prefix("bytes=")?;
+        let (start, end) = rest.split_once('-')?;
+        let start: usize = start.parse().ok()?;
+        let end: usize = end.parse().ok()?;
+        if end < start {
+            return None;
+        }
+        Some((start, end + 1))
+    }
+
+    fn sf2_fixture() -> Vec<u8> {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((0_u8..60).collect::<Vec<_>>());
+        bytes
+    }
+
+    #[test]
+    fn webdav_sf2_source_streams_ranges_and_verifies_hash() {
+        let bytes = sf2_fixture();
+        let asset = MemorySf2Source::asset_for(&bytes);
+        let (mut storage, fake) = storage();
+        storage.put("assets/a.sf2", &bytes, None).unwrap();
+
+        let mut source = WebDavSf2Source::new(storage, "assets/a.sf2", asset).unwrap();
+        assert_eq!(
+            source.fetch_range(RangeRequest::new(0, 4)).unwrap(),
+            b"RIFF"
+        );
+        assert_eq!(source.downloaded(), 4);
+        assert_eq!(
+            source.fetch_range(RangeRequest::new(4, 8)).unwrap(),
+            &bytes[4..8]
+        );
+        // Cached prefix reads do not hit the transport again.
+        assert_eq!(source.fetch_range(RangeRequest::new(0, 2)).unwrap(), b"RI");
+        assert!(matches!(
+            source.fetch_range(RangeRequest::new(6, 10)),
+            Err(StorageError::InvalidRange)
+        ));
+        assert_eq!(source.finish().unwrap(), bytes);
+
+        let fake = fake.borrow();
+        let gets: Vec<&DavRequest> = fake
+            .requests
+            .iter()
+            .filter(|request| request.method == "GET")
+            .collect();
+        assert_eq!(gets.len(), 3);
+        assert_eq!(gets[0].header("Range"), Some("bytes=0-3"));
+        assert_eq!(gets[1].header("Range"), Some("bytes=4-7"));
+        assert_eq!(gets[2].header("Range"), Some("bytes=8-63"));
+    }
+
+    #[test]
+    fn webdav_sf2_source_accepts_server_ignoring_range() {
+        let bytes = sf2_fixture();
+        let asset = MemorySf2Source::asset_for(&bytes);
+        let (mut storage, fake) = storage();
+        storage.put("assets/a.sf2", &bytes, None).unwrap();
+        fake.borrow_mut().ignore_range = true;
+
+        let mut source = WebDavSf2Source::new(storage, "assets/a.sf2", asset).unwrap();
+        assert_eq!(
+            source.fetch_range(RangeRequest::new(0, 4)).unwrap(),
+            b"RIFF"
+        );
+        assert_eq!(
+            source.fetch_range(RangeRequest::new(4, 8)).unwrap(),
+            &bytes[4..8]
+        );
+        assert_eq!(source.finish().unwrap(), bytes);
+    }
+
+    #[test]
+    fn webdav_sf2_source_maps_missing_and_unsatisfiable_ranges() {
+        let bytes = sf2_fixture();
+        let asset = MemorySf2Source::asset_for(&bytes);
+        let (storage, fake) = storage();
+        let mut source = WebDavSf2Source::new(storage, "assets/missing.sf2", asset).unwrap();
+        assert!(matches!(
+            source.fetch_range(RangeRequest::new(0, 4)),
+            Err(StorageError::NotFound(_))
+        ));
+        fake.borrow_mut().forced_status = Some(416);
+        assert!(matches!(
+            source.fetch_range(RangeRequest::new(0, 4)),
+            Err(StorageError::InvalidRange)
+        ));
+        fake.borrow_mut().forced_status = Some(500);
+        assert!(matches!(
+            source.fetch_range(RangeRequest::new(0, 4)),
             Err(StorageError::Backend(_))
         ));
     }

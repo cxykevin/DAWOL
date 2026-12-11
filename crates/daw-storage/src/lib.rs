@@ -32,7 +32,7 @@ pub use repo::{
     LoadedProject, ProjectRepo, RecoveryPlan, RepoError, SnapshotCandidate, LEASES_DIR,
     MAX_LEASE_BYTES, MAX_PROJECT_BYTES, PROJECT_FILE, SNAPSHOTS_DIR, UPDATES_DIR,
 };
-pub use webdav::{DavRequest, DavResponse, DavTransport, WebDavStorage};
+pub use webdav::{DavRequest, DavResponse, DavTransport, WebDavSf2Source, WebDavStorage};
 
 /// Storage failures shared by WebDAV and the local cache.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
