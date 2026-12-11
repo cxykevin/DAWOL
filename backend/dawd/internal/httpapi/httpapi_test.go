@@ -177,8 +177,8 @@ func TestMcpToolsListAndProjectRead(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listed.Result.Tools) != 3 {
-		t.Fatalf("tools = %d, want 3", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 4 {
+		t.Fatalf("tools = %d, want 4", len(listed.Result.Tools))
 	}
 
 	readPayload := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project.read","arguments":{"docId":"demo"}}}`
@@ -224,6 +224,29 @@ func TestMcpToolsListAndProjectRead(t *testing.T) {
 	}
 	if traversal.Error.Code != -32603 {
 		t.Fatalf("traversal code = %d, want -32603; body: %s", traversal.Error.Code, rec.Body.String())
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, "files"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "files", "a.bin"), []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec = serve(h, http.MethodPost, "/v1/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dav.stat","arguments":{"path":"files/a.bin"}}}`),
+		map[string]string{"X-DAWOL-Scopes": "dav:ro"})
+	var stat struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &stat); err != nil {
+		t.Fatalf("decode dav.stat: %v", err)
+	}
+	if len(stat.Result.Content) != 1 || !strings.Contains(stat.Result.Content[0].Text, `"size":3`) {
+		t.Fatalf("dav.stat content = %#v; body: %s", stat.Result.Content, rec.Body.String())
 	}
 }
 

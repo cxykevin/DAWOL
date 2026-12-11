@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -44,6 +45,12 @@ var mcpTools = []mcpTool{
 	{
 		Name:        "dav.list",
 		Description: "List a WebDAV collection.",
+		Scope:       "dav:ro",
+		InputSchema: json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"}},"additionalProperties":false}`),
+	},
+	{
+		Name:        "dav.stat",
+		Description: "Stat a WebDAV resource.",
 		Scope:       "dav:ro",
 		InputSchema: json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"}},"additionalProperties":false}`),
 	},
@@ -171,6 +178,24 @@ func (s *server) runMCPTool(name string, args map[string]any) (string, error) {
 		}
 		sort.Strings(names)
 		encoded, _ := json.Marshal(names)
+		return string(encoded), nil
+	case "dav.stat":
+		rel, _ := args["path"].(string)
+		full, ok := safeJoin(s.cfg.Root, rel)
+		if !ok {
+			return "", errors.New("invalid path")
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			return "", err
+		}
+		encoded, _ := json.Marshal(map[string]any{
+			"path":     strings.TrimPrefix(path.Clean("/"+rel), "/"),
+			"name":     info.Name(),
+			"size":     info.Size(),
+			"dir":      info.IsDir(),
+			"modified": info.ModTime().UTC().Format(time.RFC3339),
+		})
 		return string(encoded), nil
 	default:
 		return "", errors.New("tool is not implemented")
