@@ -525,6 +525,41 @@ mod tests {
     }
 
     #[test]
+    fn three_level_flattened_render_matches_manual_layout() {
+        let mut root = Project::new("root", "Root");
+        root.tempo = daw_model::TempoMap::new(120.0);
+        root.subprojects
+            .push(placement("pl1", "a", 960, 4_800, TimeMode::Conform));
+
+        let mut middle = Project::new("a", "A");
+        middle.tempo = daw_model::TempoMap::new(120.0);
+        middle
+            .subprojects
+            .push(placement("pl2", "b", 480, 4_800, TimeMode::Conform));
+
+        let mut source = MapSource::new();
+        source.insert(middle);
+        source.insert(child_project("b", 120.0));
+        let flattened = flatten_project(&root, &source).unwrap();
+        assert_eq!(flattened.tracks[0].clips[0].start, 1_440);
+
+        let mut expected_track = child_project("b", 120.0).tracks.remove(0);
+        expected_track.id = "pl1/pl2/child_trk".into();
+        expected_track.clips[0].id = "pl1/pl2/child_clip".into();
+        expected_track.clips[0].start = 1_440;
+        expected_track.clips[0].notes[0].id = "pl1/pl2/child_clip/n".into();
+        let mut expected = Project::new("root", "Root");
+        expected.tempo = daw_model::TempoMap::new(120.0);
+        expected.tracks.push(expected_track);
+
+        let range = crate::RenderRange::new(0, 4_800).unwrap();
+        let options = crate::RenderOptions::new(48_000, 10.0);
+        let flattened_audio = crate::render_project(&flattened, range, options).unwrap();
+        let expected_audio = crate::render_project(&expected, range, options).unwrap();
+        assert_eq!(flattened_audio.samples, expected_audio.samples);
+    }
+
+    #[test]
     fn loop_count_above_cap_is_rejected() {
         let mut root = Project::new("root", "Root");
         let mut looping = placement("pl", "child", 0, 1_920, TimeMode::Conform);
