@@ -22,6 +22,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo check -p daw-app --target wasm32-unknown-unknown
+      - run: node tools/test-worklet-dsp.mjs
 
   go:
     runs-on: ubuntu-latest

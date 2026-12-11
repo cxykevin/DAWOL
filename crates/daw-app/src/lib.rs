@@ -217,6 +217,9 @@ struct App {
     audio_source: Option<AudioBufferSourceNode>,
     audio_worklet: Option<AudioWorkletNode>,
     audio_worklet_active: bool,
+    audio_worklet_realtime: bool,
+    audio_param_sab: Option<JsValue>,
+    worklet_msg_cb: Option<Closure<dyn FnMut(MessageEvent)>>,
     audio_end_tick: Option<u64>,
     audio_unavailable: bool,
     asset_library: AssetLibrary,
@@ -342,6 +345,9 @@ impl App {
             audio_source: None,
             audio_worklet: None,
             audio_worklet_active: false,
+            audio_worklet_realtime: false,
+            audio_param_sab: None,
+            worklet_msg_cb: None,
             audio_end_tick: None,
             audio_unavailable: false,
             asset_library: AssetLibrary::new(),
@@ -1544,6 +1550,7 @@ impl App {
                 }
             };
             let parts = js_sys::Array::new();
+            parts.push(&JsValue::from_str(include_str!("audio_worklet_dsp.js")));
             parts.push(&JsValue::from_str(include_str!("audio_worklet.js")));
             let blob = match Blob::new_with_str_sequence(parts.as_ref()) {
                 Ok(blob) => blob,
@@ -1590,12 +1597,151 @@ impl App {
                 worklet_log_error("connect", &error);
                 return;
             }
+            let message_app = app.clone();
+            let message_cb = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+                let data = event.data();
+                let Ok(object) = data.dyn_into::<js_sys::Object>() else {
+                    return;
+                };
+                let kind = js_sys::Reflect::get(&object, &JsValue::from_str("type"))
+                    .ok()
+                    .and_then(|value| value.as_string())
+                    .unwrap_or_default();
+                match kind.as_str() {
+                    "ended" => {
+                        let mut app = message_app.borrow_mut();
+                        app.audio_worklet_active = false;
+                        app.audio_worklet_realtime = false;
+                        app.audio_end_tick = None;
+                        app.shell.transport.playing = false;
+                        app.shell.set_status("播放结束");
+                        app.render_now();
+                    }
+                    "param-sab" => {
+                        if let Ok(buffer) =
+                            js_sys::Reflect::get(&object, &JsValue::from_str("buffer"))
+                        {
+                            message_app.borrow_mut().audio_param_sab = Some(buffer);
+                        }
+                    }
+                    "error" => {
+                        let detail = js_sys::Reflect::get(&object, &JsValue::from_str("message"))
+                            .ok()
+                            .and_then(|value| value.as_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let mut app = message_app.borrow_mut();
+                        app.audio_worklet_active = false;
+                        app.audio_worklet_realtime = false;
+                        app.audio_end_tick = None;
+                        app.shell.transport.playing = false;
+                        app.shell
+                            .set_status(format!("AudioWorklet 实时 DSP 失败：{detail}"));
+                        app.render_now();
+                    }
+                    _ => {}
+                }
+            });
+            if let Ok(port) = node.port() {
+                port.set_onmessage(Some(message_cb.as_ref().unchecked_ref()));
+            }
             let mut app = app.borrow_mut();
             if app.audio_context.is_none() {
                 app.audio_context = Some(context);
                 app.audio_worklet = Some(node);
+                app.worklet_msg_cb = Some(message_cb);
             }
         });
+    }
+
+    fn project_uses_sf2(&self) -> bool {
+        self.project.tracks.iter().any(|track| {
+            track
+                .instrument
+                .as_ref()
+                .is_some_and(|instrument| instrument.kind.eq_ignore_ascii_case("sf2"))
+        })
+    }
+
+    /// Starts the 128-frame real-time worklet path for sine/empty-instrument
+    /// projects. SF2 projects still use the pre-rendered PCM path until the
+    /// browser-side SF2 streaming parser lands.
+    fn try_start_audio_worklet_realtime(&mut self, start: u64) -> Result<bool, JsValue> {
+        let Some(node) = self.audio_worklet.as_ref() else {
+            return Ok(false);
+        };
+        if self.project_uses_sf2() {
+            return Ok(false);
+        }
+        if let Some(context) = self.audio_context.as_ref() {
+            if context.state() == AudioContextState::Suspended {
+                let _ = context.resume();
+            }
+        }
+        let project = serde_json::to_string(&self.project).map_err(js_error)?;
+        let sample_rate = self
+            .audio_context
+            .as_ref()
+            .map_or(f64::from(daw_audio_host::DEFAULT_SAMPLE_RATE), |context| {
+                f64::from(context.sample_rate())
+            });
+        let message = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("realtime"),
+        )?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("project"),
+            &JsValue::from_str(&project),
+        )?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("startTick"),
+            &JsValue::from_f64(start as f64),
+        )?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("sampleRate"),
+            &JsValue::from_f64(sample_rate),
+        )?;
+        node.port()?.post_message(&message)?;
+        let end = RenderRange::whole_project(&self.project)
+            .map_or(start.saturating_add(1), |range| range.end_tick);
+        self.audio_worklet_active = true;
+        self.audio_worklet_realtime = true;
+        self.audio_end_tick = Some(end);
+        self.audio_unavailable = false;
+        Ok(true)
+    }
+
+    fn update_worklet_project(&mut self) -> Result<bool, JsValue> {
+        let Some(node) = self.audio_worklet.as_ref() else {
+            return Ok(false);
+        };
+        if !self.audio_worklet_realtime {
+            return Ok(false);
+        }
+        if self.project_uses_sf2() {
+            return Ok(false);
+        }
+        let project = serde_json::to_string(&self.project).map_err(js_error)?;
+        let message = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("project"),
+        )?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("project"),
+            &JsValue::from_str(&project),
+        )?;
+        node.port()?.post_message(&message)?;
+        self.audio_end_tick = RenderRange::whole_project(&self.project)
+            .map(|range| range.end_tick)
+            .or(self.audio_end_tick);
+        Ok(true)
     }
 
     fn try_start_audio_worklet(
@@ -2068,6 +2214,13 @@ impl App {
             return Ok(());
         }
         if self.audio_worklet.is_some() {
+            if let Ok(true) = self.try_start_audio_worklet_realtime(start) {
+                self.shell.set_status(format!(
+                    "AudioWorklet 实时 DSP · {} 音符",
+                    self.audio_note_count()
+                ));
+                return Ok(());
+            }
             match self.try_start_audio_worklet(&rendered, end) {
                 Ok(true) => {
                     let notes = self.audio_note_count();
@@ -2077,7 +2230,7 @@ impl App {
                         ""
                     };
                     self.shell
-                        .set_status(format!("AudioWorklet 实时播放 · {notes} 音符{suffix}"));
+                        .set_status(format!("AudioWorklet PCM 播放 · {notes} 音符{suffix}"));
                     return Ok(());
                 }
                 Ok(false) => {}
@@ -2134,10 +2287,27 @@ impl App {
             }
             self.audio_worklet_active = false;
         }
+        self.audio_worklet_realtime = false;
+        self.audio_param_sab = None;
         self.audio_end_tick = None;
     }
 
     fn restart_audio_if_playing(&mut self) {
+        if self.audio_worklet_realtime {
+            match self.update_worklet_project() {
+                Ok(true) => {
+                    self.shell.set_status("实时参数已更新");
+                    return;
+                }
+                Ok(false) => {
+                    self.stop_audio();
+                }
+                Err(error) => {
+                    web_sys::console::warn_1(&error);
+                    self.stop_audio();
+                }
+            }
+        }
         if self.audio_active() {
             self.stop_audio();
             self.sync_audio();
