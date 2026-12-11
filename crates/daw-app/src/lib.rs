@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod mixer;
 mod pianoroll;
 mod storage;
 
@@ -203,6 +204,9 @@ struct App {
     piano_roll: PianoRoll,
     piano_open: bool,
     piano_clip: Option<(String, String)>,
+    mixer: mixer::MixerState,
+    mixer_open: bool,
+    mixer_drag: Option<mixer::MixerDrag>,
     collab_doc: CollabDoc,
     collab_clip: Option<String>,
     pending_remote_ops: RemoteQueue,
@@ -305,12 +309,14 @@ impl App {
             body.append_child(&live)?;
         }
 
+        let initial_project = Project::demo();
+        let initial_mixer = mixer::MixerState::from_project(&initial_project);
         let mut app = Self {
             window,
             canvas,
             context,
             shell,
-            project: Project::demo(),
+            project: initial_project,
             repo,
             project_etag: None,
             collab,
@@ -323,6 +329,9 @@ impl App {
             piano_roll: PianoRoll::default(),
             piano_open: false,
             piano_clip: None,
+            mixer: initial_mixer,
+            mixer_open: false,
+            mixer_drag: None,
             collab_doc: CollabDoc::new(),
             collab_clip: None,
             pending_remote_ops,
@@ -379,6 +388,7 @@ impl App {
         self.shell.set_tracks(project_to_tracks(&project));
         self.project = project;
         self.project_etag = etag;
+        self.mixer = mixer::MixerState::from_project(&self.project);
         self.shell.set_status(status);
         if self.piano_open {
             self.reload_piano();
@@ -563,6 +573,9 @@ impl App {
             let remote = self.remote_selections();
             pianoroll::paint_piano_roll(&self.piano_roll, self.piano_panel(), &mut list, &remote);
         }
+        if self.mixer_open && self.shell.dialog.is_none() {
+            mixer::paint_mixer(&self.mixer, self.mixer_rect(), &mut list);
+        }
         self.paint_presence(&mut list);
         self.draw(&list)?;
         self.update_a11y()
@@ -616,7 +629,7 @@ impl App {
             ));
             avatar_x += 24.0;
         }
-        if self.piano_open {
+        if self.piano_open || self.mixer_open {
             return;
         }
         drop(view);
@@ -739,6 +752,20 @@ impl App {
                 self.shell.set_status(format!("导出失败：{error:?}"));
                 self.render_now();
             }
+            return;
+        }
+        if !modifiers.command() && key.eq_ignore_ascii_case("m") && self.shell.dialog.is_none() {
+            self.mixer_open = !self.mixer_open;
+            if self.mixer_open {
+                self.mixer = mixer::MixerState::from_project(&self.project);
+            }
+            self.mixer_drag = None;
+            self.shell.set_status(if self.mixer_open {
+                "混音台 · 拖动推子/点击 M/S/效果"
+            } else {
+                "已关闭混音台"
+            });
+            self.render_now();
             return;
         }
         if self.handle_piano_key(key, modifiers) {
@@ -1057,11 +1084,190 @@ impl App {
         }
     }
 
+    fn mixer_rect(&self) -> Rect {
+        let status_y = self.shell.layout.status.y;
+        let top = (status_y - mixer::MIXER_HEIGHT).max(self.shell.layout.transport.max_y());
+        Rect::new(
+            0.0,
+            top,
+            self.shell.layout.viewport.w,
+            (status_y - top).max(0.0),
+        )
+    }
+
+    fn set_channel_gain(&mut self, channel: usize, gain_db: f32) {
+        let Some(view) = self.mixer.channels.get_mut(channel) else {
+            return;
+        };
+        view.gain_db = gain_db;
+        let track_index = view.track_index;
+        if let Some(track) = self.project.tracks.get_mut(track_index) {
+            track.gain_db = gain_db;
+        }
+    }
+
+    fn set_channel_pan(&mut self, channel: usize, pan: f32) {
+        let Some(view) = self.mixer.channels.get_mut(channel) else {
+            return;
+        };
+        view.pan = pan;
+        let track_index = view.track_index;
+        if let Some(track) = self.project.tracks.get_mut(track_index) {
+            track.pan = pan;
+        }
+    }
+
+    fn toggle_channel_mute(&mut self, channel: usize) {
+        let Some(view) = self.mixer.channels.get_mut(channel) else {
+            return;
+        };
+        view.mute = !view.mute;
+        let mute = view.mute;
+        let track_index = view.track_index;
+        if let Some(track) = self.project.tracks.get_mut(track_index) {
+            track.mute = mute;
+        }
+    }
+
+    fn toggle_channel_solo(&mut self, channel: usize) {
+        let Some(view) = self.mixer.channels.get_mut(channel) else {
+            return;
+        };
+        view.solo = !view.solo;
+        let solo = view.solo;
+        let track_index = view.track_index;
+        if let Some(track) = self.project.tracks.get_mut(track_index) {
+            track.solo = solo;
+        }
+    }
+
+    fn toggle_effect(&mut self, channel: Option<usize>, index: usize) {
+        if let Some(channel) = channel {
+            let Some(view) = self.mixer.channels.get_mut(channel) else {
+                return;
+            };
+            let Some(effect) = view.effects.get_mut(index) else {
+                return;
+            };
+            effect.enabled = !effect.enabled;
+            let enabled = effect.enabled;
+            let track_index = view.track_index;
+            if let Some(effect) = self
+                .project
+                .tracks
+                .get_mut(track_index)
+                .and_then(|track| track.effects.get_mut(index))
+            {
+                effect.set_enabled(enabled);
+            }
+        } else if let Some(effect) = self.mixer.master_effects.get_mut(index) {
+            effect.enabled = !effect.enabled;
+            let enabled = effect.enabled;
+            if let Some(effect) = self.project.master.effects.get_mut(index) {
+                effect.set_enabled(enabled);
+            }
+        }
+    }
+
+    fn handle_mixer_down(&mut self, pos: Point, panel: Rect) {
+        let counts: Vec<usize> = self
+            .mixer
+            .channels
+            .iter()
+            .map(|channel| channel.effects.len())
+            .collect();
+        let layout = mixer::MixerLayout::new(panel, &counts, self.mixer.master_effects.len());
+        let Some(hit) = layout.hit_test(pos) else {
+            return;
+        };
+        match hit {
+            mixer::MixerHit::Fader(channel) => {
+                self.mixer_drag = Some(mixer::MixerDrag::Fader(channel));
+                if let Some(strip) = layout.strips.get(channel) {
+                    let gain = mixer::y_to_gain(pos.y, strip.fader);
+                    self.set_channel_gain(channel, gain);
+                }
+            }
+            mixer::MixerHit::MasterFader => {
+                self.mixer_drag = Some(mixer::MixerDrag::MasterFader);
+                self.mixer.master_gain_db = mixer::y_to_gain(pos.y, layout.master.fader);
+                self.project.master.gain_db = self.mixer.master_gain_db;
+            }
+            mixer::MixerHit::Pan(channel) => {
+                self.mixer_drag = Some(mixer::MixerDrag::Pan(channel));
+                if let Some(strip) = layout.strips.get(channel) {
+                    let pan = mixer::x_to_pan(pos.x, strip.pan);
+                    self.set_channel_pan(channel, pan);
+                }
+            }
+            mixer::MixerHit::Mute(channel) => {
+                self.toggle_channel_mute(channel);
+                self.restart_mixer_audio();
+            }
+            mixer::MixerHit::Solo(channel) => {
+                self.toggle_channel_solo(channel);
+                self.restart_mixer_audio();
+            }
+            mixer::MixerHit::Effect { channel, index } => {
+                self.toggle_effect(channel, index);
+                self.restart_mixer_audio();
+            }
+        }
+        self.shell.set_status("混音台已更新");
+        self.render_now();
+    }
+
+    fn handle_mixer_move(&mut self, pos: Point) {
+        let Some(drag) = self.mixer_drag else {
+            return;
+        };
+        let panel = self.mixer_rect();
+        let counts: Vec<usize> = self
+            .mixer
+            .channels
+            .iter()
+            .map(|channel| channel.effects.len())
+            .collect();
+        let layout = mixer::MixerLayout::new(panel, &counts, self.mixer.master_effects.len());
+        match drag {
+            mixer::MixerDrag::Fader(channel) => {
+                if let Some(strip) = layout.strips.get(channel) {
+                    let gain = mixer::y_to_gain(pos.y, strip.fader);
+                    self.set_channel_gain(channel, gain);
+                }
+            }
+            mixer::MixerDrag::MasterFader => {
+                self.mixer.master_gain_db = mixer::y_to_gain(pos.y, layout.master.fader);
+                self.project.master.gain_db = self.mixer.master_gain_db;
+            }
+            mixer::MixerDrag::Pan(channel) => {
+                if let Some(strip) = layout.strips.get(channel) {
+                    let pan = mixer::x_to_pan(pos.x, strip.pan);
+                    self.set_channel_pan(channel, pan);
+                }
+            }
+        }
+        self.render_now();
+    }
+
+    fn restart_mixer_audio(&mut self) {
+        if self.audio_active() {
+            self.restart_audio_if_playing();
+        }
+    }
+
     fn on_pointer_down(&mut self, pos: Point, alt: bool, shift: bool) {
         if self.text_editor.is_some() {
             self.close_text_editor();
             self.render_now();
             return;
+        }
+        if self.mixer_open && self.shell.dialog.is_none() {
+            let panel = self.mixer_rect();
+            if panel.contains(pos) {
+                self.handle_mixer_down(pos, panel);
+                return;
+            }
         }
         if self.piano_open && self.shell.dialog.is_none() && self.piano_panel().contains(pos) {
             let panel = self.piano_panel();
@@ -1105,6 +1311,13 @@ impl App {
     }
 
     fn on_pointer_move(&mut self, pos: Point, alt: bool) {
+        if self.mixer_drag.is_some() {
+            self.handle_mixer_move(pos);
+            return;
+        }
+        if self.mixer_open && self.mixer_rect().contains(pos) {
+            return;
+        }
         if self.piano_open && self.shell.dialog.is_none() {
             let panel = self.piano_panel();
             let clip = pianoroll::note_clip(panel);
@@ -1139,6 +1352,11 @@ impl App {
     }
 
     fn on_pointer_up(&mut self) {
+        if self.mixer_drag.take().is_some() {
+            self.restart_mixer_audio();
+            self.render_now();
+            return;
+        }
         if self.piano_open && self.piano_roll.marquee_active() {
             let count = self.piano_roll.commit_select();
             self.shell.set_status(format!("框选 {count} 音符"));
@@ -2120,6 +2338,8 @@ fn is_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
             | "P"
             | "v"
             | "V"
+            | "m"
+            | "M"
     ) || (modifiers.command()
         && (key.eq_ignore_ascii_case("s")
             || key.eq_ignore_ascii_case("o")
