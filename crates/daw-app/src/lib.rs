@@ -21,11 +21,12 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    AudioBufferSourceNode, AudioContext, AudioContextState, Blob, BroadcastChannel,
-    CanvasRenderingContext2d, Event, File, FileSystemDirectoryHandle, FileSystemFileHandle,
-    FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
-    HtmlAnchorElement, HtmlCanvasElement, HtmlElement, HtmlInputElement, KeyboardEvent,
-    MessageEvent, MouseEvent, PointerEvent, Url, WheelEvent,
+    AudioBufferSourceNode, AudioContext, AudioContextState, AudioWorkletNode,
+    AudioWorkletNodeOptions, Blob, BroadcastChannel, CanvasRenderingContext2d, Event, File,
+    FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions,
+    FileSystemGetFileOptions, FileSystemWritableFileStream, HtmlAnchorElement, HtmlCanvasElement,
+    HtmlElement, HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, Url,
+    WheelEvent,
 };
 
 use daw_audio_host::{
@@ -82,6 +83,7 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     )?));
     App::install_handlers(&app)?;
     App::start_ticker(&app)?;
+    App::init_audio_worklet(&app);
     App::restore_opfs_assets(&app);
     app.borrow_mut().render()?;
     Ok(())
@@ -89,6 +91,10 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
 
 fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
+}
+
+fn worklet_log_error(stage: &str, error: &JsValue) {
+    web_sys::console::warn_2(&JsValue::from_str(stage), error);
 }
 
 fn now_ms() -> f64 {
@@ -205,6 +211,8 @@ struct App {
     wheel_accum: f64,
     audio_context: Option<AudioContext>,
     audio_source: Option<AudioBufferSourceNode>,
+    audio_worklet: Option<AudioWorkletNode>,
+    audio_worklet_active: bool,
     audio_end_tick: Option<u64>,
     audio_unavailable: bool,
     asset_library: AssetLibrary,
@@ -323,6 +331,8 @@ impl App {
             wheel_accum: 0.0,
             audio_context: None,
             audio_source: None,
+            audio_worklet: None,
+            audio_worklet_active: false,
             audio_end_tick: None,
             audio_unavailable: false,
             asset_library: AssetLibrary::new(),
@@ -737,7 +747,7 @@ impl App {
         let before = self.shell.transport.position_ticks;
         let effect = self.shell.handle_key(key, modifiers);
         self.handle_effect(effect);
-        if self.shell.transport.position_ticks != before && self.audio_source.is_some() {
+        if self.shell.transport.position_ticks != before && self.audio_active() {
             self.restart_audio_if_playing();
         } else {
             self.sync_audio();
@@ -1086,8 +1096,7 @@ impl App {
         let before = self.shell.transport.position_ticks;
         let effect = self.shell.pointer_down(pos);
         self.handle_effect(effect);
-        if timeline && self.audio_source.is_some() && self.shell.transport.position_ticks != before
-        {
+        if timeline && self.audio_active() && self.shell.transport.position_ticks != before {
             self.restart_audio_if_playing();
         } else {
             self.sync_audio();
@@ -1238,7 +1247,7 @@ impl App {
             program: preset.program,
         });
         self.audio_unavailable = false;
-        if self.audio_source.is_some() {
+        if self.audio_active() {
             self.stop_audio();
         }
         self.shell.set_status(format!(
@@ -1288,6 +1297,123 @@ impl App {
                 app.render_now();
             }
         });
+    }
+
+    /// Loads the AudioWorklet PCM player once at startup.
+    ///
+    /// The worklet is a thin transport for the same Rust-rendered PCM. It is
+    /// optional: browsers without AudioWorklet keep using the AudioBuffer
+    /// fallback, and the module load failure is intentionally silent.
+    fn init_audio_worklet(app: &Rc<RefCell<App>>) {
+        let app = app.clone();
+        spawn_local(async move {
+            let context = match AudioContext::new() {
+                Ok(context) => context,
+                Err(error) => {
+                    worklet_log_error("context", &error);
+                    return;
+                }
+            };
+            // A suspended context can delay worklet module loading until the
+            // first user gesture resumes it; the returned promise is allowed
+            // to stay pending in browsers that require that gesture.
+            let _ = context.resume();
+            let worklet = match context.audio_worklet() {
+                Ok(worklet) => worklet,
+                Err(error) => {
+                    worklet_log_error("audio_worklet", &error);
+                    return;
+                }
+            };
+            let parts = js_sys::Array::new();
+            parts.push(&JsValue::from_str(include_str!("audio_worklet.js")));
+            let blob = match Blob::new_with_str_sequence(parts.as_ref()) {
+                Ok(blob) => blob,
+                Err(error) => {
+                    worklet_log_error("blob", &error);
+                    return;
+                }
+            };
+            let url = match Url::create_object_url_with_blob(&blob) {
+                Ok(url) => url,
+                Err(error) => {
+                    worklet_log_error("object_url", &error);
+                    return;
+                }
+            };
+            let module = match worklet.add_module(&url) {
+                Ok(module) => module,
+                Err(error) => {
+                    let _ = Url::revoke_object_url(&url);
+                    worklet_log_error("add_module", &error);
+                    return;
+                }
+            };
+            let loaded = JsFuture::from(module).await;
+            let _ = Url::revoke_object_url(&url);
+            if let Err(error) = &loaded {
+                worklet_log_error("module_promise", error);
+                return;
+            }
+            let options = AudioWorkletNodeOptions::new();
+            let channels = js_sys::Array::new();
+            channels.push(&JsValue::from(2));
+            let channels_value: &JsValue = channels.as_ref();
+            options.set_output_channel_count(channels_value);
+            let node = match AudioWorkletNode::new_with_options(&context, "dawol-player", &options)
+            {
+                Ok(node) => node,
+                Err(error) => {
+                    worklet_log_error("node", &error);
+                    return;
+                }
+            };
+            if let Err(error) = node.connect_with_audio_node(&context.destination()) {
+                worklet_log_error("connect", &error);
+                return;
+            }
+            let mut app = app.borrow_mut();
+            if app.audio_context.is_none() {
+                app.audio_context = Some(context);
+                app.audio_worklet = Some(node);
+            }
+        });
+    }
+
+    fn try_start_audio_worklet(
+        &mut self,
+        rendered: &AudioRender,
+        end: u64,
+    ) -> Result<bool, JsValue> {
+        let Some(node) = self.audio_worklet.as_ref() else {
+            return Ok(false);
+        };
+        if let Some(context) = self.audio_context.as_ref() {
+            if context.state() == AudioContextState::Suspended {
+                let _ = context.resume();
+            }
+        }
+        let samples = js_sys::Float32Array::from(rendered.samples.as_slice());
+        let message = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("play"),
+        )?;
+        js_sys::Reflect::set(&message, &JsValue::from_str("samples"), &samples)?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("frame"),
+            &JsValue::from_f64(0.0),
+        )?;
+        let transfer = js_sys::Array::new();
+        transfer.push(&samples.buffer());
+        node.port()?
+            .post_message_with_transferable(&message, &transfer)?;
+        self.audio_worklet_active = true;
+        self.audio_end_tick = Some(end);
+        self.audio_unavailable = false;
+        Ok(true)
     }
 
     fn render_audio(
@@ -1647,7 +1773,7 @@ impl App {
         if self.audio_unavailable {
             return;
         }
-        if self.audio_source.is_none() {
+        if !self.audio_active() {
             if let Err(error) = self.start_audio() {
                 self.audio_unavailable = true;
                 self.shell
@@ -1664,7 +1790,7 @@ impl App {
     }
 
     fn start_audio(&mut self) -> Result<(), JsValue> {
-        if self.audio_source.is_some() {
+        if self.audio_active() {
             return Ok(());
         }
         let Some(project_range) = RenderRange::whole_project(&self.project) else {
@@ -1713,17 +1839,38 @@ impl App {
         if self.audio_context.is_none() {
             self.audio_context = Some(AudioContext::new()?);
         }
-        let Some(context) = self.audio_context.as_ref() else {
-            return Ok(());
-        };
-        if context.state() == AudioContextState::Suspended {
-            let _ = context.resume();
+        if let Some(context) = self.audio_context.as_ref() {
+            if context.state() == AudioContextState::Suspended {
+                let _ = context.resume();
+            }
         }
         let frames = u32::try_from(rendered.frames()).unwrap_or(0);
         if frames == 0 {
             self.shell.transport.playing = false;
             return Ok(());
         }
+        if self.audio_worklet.is_some() {
+            match self.try_start_audio_worklet(&rendered, end) {
+                Ok(true) => {
+                    let notes = self.audio_note_count();
+                    let suffix = if end < project_range.end_tick {
+                        "（30 秒试听上限）"
+                    } else {
+                        ""
+                    };
+                    self.shell
+                        .set_status(format!("AudioWorklet 实时播放 · {notes} 音符{suffix}"));
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    web_sys::console::warn_1(&error);
+                }
+            }
+        }
+        let Some(context) = self.audio_context.as_ref() else {
+            return Ok(());
+        };
         let buffer = context.create_buffer(2, frames, sample_rate as f32)?;
         let mut left = Vec::with_capacity(rendered.frames());
         let mut right = Vec::with_capacity(rendered.frames());
@@ -1752,16 +1899,28 @@ impl App {
         Ok(())
     }
 
+    fn audio_active(&self) -> bool {
+        self.audio_source.is_some() || self.audio_worklet_active
+    }
+
     #[allow(deprecated)]
     fn stop_audio(&mut self) {
         if let Some(source) = self.audio_source.take() {
             let _ = source.stop_with_when(0.0);
         }
+        if self.audio_worklet_active {
+            if let Some(node) = self.audio_worklet.as_ref() {
+                if let Ok(port) = node.port() {
+                    let _ = port.post_message(&JsValue::from_str("stop"));
+                }
+            }
+            self.audio_worklet_active = false;
+        }
         self.audio_end_tick = None;
     }
 
     fn restart_audio_if_playing(&mut self) {
-        if self.audio_source.is_some() {
+        if self.audio_active() {
             self.stop_audio();
             self.sync_audio();
         }
