@@ -25,9 +25,9 @@ use web_sys::{
     AudioBufferSourceNode, AudioContext, AudioContextState, AudioWorkletNode,
     AudioWorkletNodeOptions, Blob, BroadcastChannel, CanvasRenderingContext2d, Event, File,
     FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions,
-    FileSystemGetFileOptions, FileSystemWritableFileStream, HtmlAnchorElement, HtmlCanvasElement,
-    HtmlElement, HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, Url,
-    WheelEvent,
+    FileSystemGetFileOptions, FileSystemWritableFileStream, Headers, HtmlAnchorElement,
+    HtmlCanvasElement, HtmlElement, HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent,
+    PointerEvent, Request, RequestInit, RequestMode, Response, Url, WheelEvent,
 };
 
 use daw_audio_host::{
@@ -145,6 +145,115 @@ async fn opfs_read_asset(sha256: &str) -> Result<Option<Vec<u8>>, JsValue> {
     Ok(Some(js_sys::Uint8Array::new(&buffer).to_vec()))
 }
 
+const SF2_RANGE_SEGMENT: usize = 1024 * 1024;
+const SF2_BROWSER_MAX: usize = 128 * 1024 * 1024;
+
+async fn fetch_sf2_webdav(url: &str) -> Result<Vec<u8>, JsValue> {
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("window unavailable"))?;
+    let mut bytes = Vec::new();
+    let mut start = 0_usize;
+    let mut total = None;
+    loop {
+        if start >= SF2_BROWSER_MAX {
+            return Err(JsValue::from_str("SF2 WebDAV file exceeds 128 MiB"));
+        }
+        let headers = Headers::new()?;
+        let end = start.saturating_add(SF2_RANGE_SEGMENT).saturating_sub(1);
+        headers.set("Range", &format!("bytes={start}-{end}"))?;
+        let init = RequestInit::new();
+        init.set_method("GET");
+        init.set_headers(&headers);
+        init.set_mode(RequestMode::Cors);
+        let request = Request::new_with_str_and_init(url, &init)?;
+        let response = JsFuture::from(window.fetch_with_request(&request)).await?;
+        let response: Response = response.dyn_into()?;
+        let status = response.status();
+        if let Some(range) = response.headers().get("Content-Range")? {
+            if let Some((_, value)) = range.rsplit_once('/') {
+                total = value.parse::<usize>().ok().or(total);
+            }
+        }
+        let body = JsFuture::from(response.array_buffer()?).await?;
+        let chunk = js_sys::Uint8Array::new(&body).to_vec();
+        match status {
+            206 => {
+                if chunk.is_empty() {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+                start = bytes.len();
+                if bytes.len() > SF2_BROWSER_MAX {
+                    return Err(JsValue::from_str("SF2 WebDAV file exceeds 128 MiB"));
+                }
+                if total.is_some_and(|total| bytes.len() >= total) {
+                    break;
+                }
+                if chunk.len() < SF2_RANGE_SEGMENT {
+                    break;
+                }
+            }
+            200 => {
+                if !bytes.is_empty() {
+                    return Err(JsValue::from_str("WebDAV server changed Range mode"));
+                }
+                bytes = chunk;
+                break;
+            }
+            404 => return Err(JsValue::from_str("SF2 WebDAV 404")),
+            416 => {
+                if bytes.is_empty() {
+                    return Err(JsValue::from_str("SF2 WebDAV invalid range"));
+                }
+                break;
+            }
+            _ => return Err(JsValue::from_str(&format!("SF2 WebDAV HTTP {status}"))),
+        }
+    }
+    if bytes.is_empty() {
+        return Err(JsValue::from_str("SF2 WebDAV returned no bytes"));
+    }
+    if total.is_some_and(|total| bytes.len() != total) {
+        return Err(JsValue::from_str("SF2 WebDAV incomplete file"));
+    }
+    Ok(bytes)
+}
+
+fn import_sf2_from_webdav(app: Rc<RefCell<App>>) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(url)) = window.prompt_with_message("SF2 WebDAV URL（支持 Range）") else {
+        return;
+    };
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    {
+        let mut app = app.borrow_mut();
+        app.shell.set_status("WebDAV SF2 下载中…");
+        app.render_now();
+    }
+    spawn_local(async move {
+        match fetch_sf2_webdav(&url).await {
+            Ok(bytes) => {
+                let size = bytes.len();
+                app.borrow_mut().import_sf2_bytes(bytes);
+                let mut app = app.borrow_mut();
+                app.shell
+                    .set_status(format!("WebDAV SF2 已下载 · {} KB", size / 1024));
+                app.render_now();
+            }
+            Err(error) => {
+                let message = error.as_string().unwrap_or_else(|| format!("{error:?}"));
+                let mut app = app.borrow_mut();
+                app.shell.set_status(format!("WebDAV SF2 失败：{message}"));
+                app.render_now();
+            }
+        }
+    });
+}
+
 #[derive(Debug)]
 struct RemoteOp {
     client_id: String,
@@ -225,6 +334,9 @@ struct App {
     asset_library: AssetLibrary,
     sf2_input: Option<HtmlInputElement>,
     sf2_input_cb: Option<Closure<dyn FnMut(Event)>>,
+    sf2_presets: Vec<(u16, u16, String)>,
+    sf2_preset_asset: Option<String>,
+    sf2_preset_index: usize,
     key_cb: Option<Closure<dyn FnMut(KeyboardEvent)>>,
     pointer_down_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
     pointer_move_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
@@ -353,6 +465,9 @@ impl App {
             asset_library: AssetLibrary::new(),
             sf2_input: None,
             sf2_input_cb: None,
+            sf2_presets: Vec::new(),
+            sf2_preset_asset: None,
+            sf2_preset_index: 0,
             key_cb: None,
             pointer_down_cb: None,
             pointer_move_cb: None,
@@ -749,7 +864,16 @@ impl App {
             }
             return;
         }
+        if modifiers.command() && modifiers.shift && key.eq_ignore_ascii_case("p") {
+            self.cycle_sf2_preset();
+            return;
+        }
         if modifiers.command() && key.eq_ignore_ascii_case("i") {
+            if modifiers.shift {
+                // WebDAV import needs an Rc<RefCell<App>>; the keydown closure
+                // handles it before `on_key` is called.
+                return;
+            }
             self.choose_sf2();
             return;
         }
@@ -1426,11 +1550,19 @@ impl App {
         let sha256 = hex::encode(Sha256::digest(&bytes));
         let bytes_len = bytes.len() as u64;
         let preset_count = bank.presets().len();
+        let presets: Vec<(u16, u16, String)> = bank
+            .presets()
+            .iter()
+            .map(|preset| (preset.bank, preset.program, preset.name.clone()))
+            .collect();
         let cache_sha = sha256.clone();
         spawn_local(async move {
             let _ = opfs_write_asset(&cache_sha, &bytes).await;
         });
         self.asset_library.insert_sf2(sha256.clone(), bank);
+        self.sf2_presets = presets;
+        self.sf2_preset_asset = Some(sha256.clone());
+        self.sf2_preset_index = 0;
         if !self
             .project
             .assets
@@ -1484,6 +1616,48 @@ impl App {
         self.render_now();
     }
 
+    /// Cycles the selected SF2 preset across every track that references the
+    /// same content-addressed asset. `Ctrl+Shift+P` exposes this without a
+    /// separate preset browser.
+    fn cycle_sf2_preset(&mut self) {
+        let Some(asset) = self.sf2_preset_asset.clone() else {
+            self.shell.set_status("没有已加载的 SF2 预设");
+            self.render_now();
+            return;
+        };
+        if self.sf2_presets.is_empty() {
+            self.shell.set_status("SF2 没有预设");
+            self.render_now();
+            return;
+        }
+        self.sf2_preset_index = (self.sf2_preset_index + 1) % self.sf2_presets.len();
+        let (bank, program, name) = self.sf2_presets[self.sf2_preset_index].clone();
+        for track in &mut self.project.tracks {
+            if track
+                .instrument
+                .as_ref()
+                .is_some_and(|instrument| instrument.asset == asset)
+            {
+                if let Some(instrument) = track.instrument.as_mut() {
+                    instrument.bank = bank;
+                    instrument.program = program;
+                }
+            }
+        }
+        if self.audio_active() {
+            self.stop_audio();
+        }
+        self.shell.set_status(format!(
+            "SF2 预设 {}/{} · {bank}:{program} {name}",
+            self.sf2_preset_index + 1,
+            self.sf2_presets.len()
+        ));
+        if self.shell.transport.playing {
+            self.sync_audio();
+        }
+        self.render_now();
+    }
+
     /// Restores persisted SF2 bytes from OPFS after the project is loaded.
     ///
     /// OPFS is an optional cache: unsupported browsers simply keep the
@@ -1511,7 +1685,18 @@ impl App {
                 let Ok(bank) = Sf2Bank::from_bytes(&bytes) else {
                     continue;
                 };
-                app.borrow_mut().asset_library.insert_sf2(sha, bank);
+                let presets: Vec<(u16, u16, String)> = bank
+                    .presets()
+                    .iter()
+                    .map(|preset| (preset.bank, preset.program, preset.name.clone()))
+                    .collect();
+                let mut app = app.borrow_mut();
+                app.asset_library.insert_sf2(sha.clone(), bank);
+                if app.sf2_preset_asset.is_none() {
+                    app.sf2_presets = presets;
+                    app.sf2_preset_asset = Some(sha);
+                    app.sf2_preset_index = 0;
+                }
                 restored += 1;
             }
             if restored > 0 {
@@ -2328,6 +2513,11 @@ impl App {
                 meta: event.meta_key(),
             };
             let editing = key_app.borrow().text_editor.is_some();
+            if !editing && modifiers.command() && modifiers.shift && key.eq_ignore_ascii_case("i") {
+                event.prevent_default();
+                import_sf2_from_webdav(key_app.clone());
+                return;
+            }
             if !editing && is_shortcut(&key, modifiers) {
                 event.prevent_default();
             }
@@ -2515,6 +2705,7 @@ fn is_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
             || key.eq_ignore_ascii_case("o")
             || key.eq_ignore_ascii_case("e")
             || key.eq_ignore_ascii_case("i")
+            || key.eq_ignore_ascii_case("p")
             || key.eq_ignore_ascii_case("z")
             || key.eq_ignore_ascii_case("v")))
 }
