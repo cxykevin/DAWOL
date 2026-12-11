@@ -22,8 +22,10 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
     AudioBufferSourceNode, AudioContext, AudioContextState, Blob, BroadcastChannel,
-    CanvasRenderingContext2d, Event, HtmlAnchorElement, HtmlCanvasElement, HtmlElement,
-    HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, Url, WheelEvent,
+    CanvasRenderingContext2d, Event, File, FileSystemDirectoryHandle, FileSystemFileHandle,
+    FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
+    HtmlAnchorElement, HtmlCanvasElement, HtmlElement, HtmlInputElement, KeyboardEvent,
+    MessageEvent, MouseEvent, PointerEvent, Url, WheelEvent,
 };
 
 use daw_audio_host::{
@@ -80,6 +82,7 @@ pub fn start(canvas_id: &str) -> Result<(), JsValue> {
     )?));
     App::install_handlers(&app)?;
     App::start_ticker(&app)?;
+    App::restore_opfs_assets(&app);
     app.borrow_mut().render()?;
     Ok(())
 }
@@ -90,6 +93,49 @@ fn js_error(error: impl std::fmt::Display) -> JsValue {
 
 fn now_ms() -> f64 {
     js_sys::Date::now()
+}
+
+const OPFS_ASSET_DIR: &str = "dawol-assets";
+
+async fn opfs_asset_dir() -> Result<FileSystemDirectoryHandle, JsValue> {
+    let storage = web_sys::window()
+        .ok_or_else(|| JsValue::from_str("window unavailable"))?
+        .navigator()
+        .storage();
+    let root = JsFuture::from(storage.get_directory()).await?;
+    let root: FileSystemDirectoryHandle = root.dyn_into()?;
+    let options = FileSystemGetDirectoryOptions::new();
+    options.set_create(true);
+    let dir =
+        JsFuture::from(root.get_directory_handle_with_options(OPFS_ASSET_DIR, &options)).await?;
+    dir.dyn_into()
+}
+
+async fn opfs_write_asset(sha256: &str, bytes: &[u8]) -> Result<(), JsValue> {
+    let dir = opfs_asset_dir().await?;
+    let options = FileSystemGetFileOptions::new();
+    options.set_create(true);
+    let file: FileSystemFileHandle =
+        JsFuture::from(dir.get_file_handle_with_options(&format!("{sha256}.sf2"), &options))
+            .await?
+            .dyn_into()?;
+    let writable: FileSystemWritableFileStream =
+        JsFuture::from(file.create_writable()).await?.dyn_into()?;
+    JsFuture::from(writable.write_with_u8_array(bytes)?).await?;
+    JsFuture::from(writable.close()).await?;
+    Ok(())
+}
+
+async fn opfs_read_asset(sha256: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    let dir = opfs_asset_dir().await?;
+    let file = match JsFuture::from(dir.get_file_handle(&format!("{sha256}.sf2"))).await {
+        Ok(handle) => handle.dyn_into::<FileSystemFileHandle>()?,
+        Err(_) => return Ok(None),
+    };
+    let blob = JsFuture::from(file.get_file()).await?;
+    let blob: File = blob.dyn_into()?;
+    let buffer = JsFuture::from(blob.array_buffer()).await?;
+    Ok(Some(js_sys::Uint8Array::new(&buffer).to_vec()))
 }
 
 #[derive(Debug)]
@@ -1147,6 +1193,10 @@ impl App {
         let sha256 = hex::encode(Sha256::digest(&bytes));
         let bytes_len = bytes.len() as u64;
         let preset_count = bank.presets().len();
+        let cache_sha = sha256.clone();
+        spawn_local(async move {
+            let _ = opfs_write_asset(&cache_sha, &bytes).await;
+        });
         self.asset_library.insert_sf2(sha256.clone(), bank);
         if !self
             .project
@@ -1199,6 +1249,45 @@ impl App {
             self.sync_audio();
         }
         self.render_now();
+    }
+
+    /// Restores persisted SF2 bytes from OPFS after the project is loaded.
+    ///
+    /// OPFS is an optional cache: unsupported browsers simply keep the
+    /// in-memory session behaviour. The hash in `project.assets` is the key and
+    /// rustysynth re-validates the file before it is marked ready.
+    fn restore_opfs_assets(app: &Rc<RefCell<App>>) {
+        let hashes: Vec<String> = app
+            .borrow()
+            .project
+            .assets
+            .iter()
+            .filter(|asset| asset.kind == AssetKind::Sf2)
+            .map(|asset| asset.sha256.clone())
+            .collect();
+        if hashes.is_empty() {
+            return;
+        }
+        let app = app.clone();
+        spawn_local(async move {
+            let mut restored = 0_usize;
+            for sha in hashes {
+                let Ok(Some(bytes)) = opfs_read_asset(&sha).await else {
+                    continue;
+                };
+                let Ok(bank) = Sf2Bank::from_bytes(&bytes) else {
+                    continue;
+                };
+                app.borrow_mut().asset_library.insert_sf2(sha, bank);
+                restored += 1;
+            }
+            if restored > 0 {
+                let mut app = app.borrow_mut();
+                app.shell
+                    .set_status(format!("已从 OPFS 恢复 {restored} 个 SF2"));
+                app.render_now();
+            }
+        });
     }
 
     fn render_audio(
