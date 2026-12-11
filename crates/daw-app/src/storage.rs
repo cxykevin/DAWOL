@@ -8,6 +8,7 @@ use web_sys::Storage;
 const PREFIX: &str = "dawol/storage/";
 
 /// Synchronous local storage backend used for the M2 offline shell.
+#[derive(Clone)]
 pub struct BrowserStorage {
     storage: Storage,
 }

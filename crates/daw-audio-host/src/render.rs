@@ -228,6 +228,8 @@ pub enum RenderError {
     },
     #[error("track {track} uses unsupported instrument kind {kind}")]
     UnsupportedInstrument { track: String, kind: String },
+    #[error("nested project expansion failed: {0}")]
+    Nested(String),
 }
 
 /// Renders the requested tick range using the deterministic sine fallback.

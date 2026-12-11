@@ -14,6 +14,7 @@ mod pianoroll;
 mod storage;
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -27,9 +28,10 @@ use web_sys::{
     FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions,
     FileSystemGetFileOptions, FileSystemWritableFileStream, Headers, HtmlAnchorElement,
     HtmlCanvasElement, HtmlElement, HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent,
-    PointerEvent, Request, RequestInit, RequestMode, Response, Url, WheelEvent,
+    PointerEvent, Request, RequestInit, RequestMode, Response, Storage, Url, WheelEvent,
 };
 
+use daw_audio_host::nested::{flatten_project, MapSource};
 use daw_audio_host::{
     render_project, render_project_with_assets, AssetLibrary, AudioRender, RenderError,
     RenderOptions, RenderRange, Sf2Bank,
@@ -302,6 +304,10 @@ struct App {
     shell: ShellState,
     project: Project,
     repo: ProjectRepo,
+    storage: Storage,
+    nested_docs: HashMap<String, Project>,
+    nested_error: Option<String>,
+    nested_open: bool,
     project_etag: Option<String>,
     collab: Rc<RefCell<CollabView>>,
     channel: Option<BroadcastChannel>,
@@ -426,6 +432,9 @@ impl App {
 
         let initial_project = Project::demo();
         let initial_mixer = mixer::MixerState::from_project(&initial_project);
+        let storage = window
+            .local_storage()?
+            .ok_or_else(|| JsValue::from_str("localStorage unavailable"))?;
         let mut app = Self {
             window,
             canvas,
@@ -433,6 +442,10 @@ impl App {
             shell,
             project: initial_project,
             repo,
+            storage,
+            nested_docs: HashMap::new(),
+            nested_error: None,
+            nested_open: false,
             project_etag: None,
             collab,
             channel,
@@ -509,11 +522,78 @@ impl App {
         self.shell.set_tracks(project_to_tracks(&project));
         self.project = project;
         self.project_etag = etag;
+        self.reload_nested_docs();
         self.mixer = mixer::MixerState::from_project(&self.project);
         self.shell.set_status(status);
         if self.piano_open {
             self.reload_piano();
         }
+    }
+
+    /// Loads live child documents through the same `ProjectRepo` used for the
+    /// root project. BrowserStorage is synchronous, so this is a deterministic
+    /// bounded walk rather than an async CRDT wait.
+    fn reload_nested_docs(&mut self) {
+        self.nested_docs.clear();
+        self.nested_error = None;
+        let mut pending: Vec<(String, String)> = self
+            .project
+            .subprojects
+            .iter()
+            .map(|placement| (placement.doc_id.clone(), placement.path.clone()))
+            .collect();
+        let mut visited = HashSet::new();
+        while let Some((doc_id, path)) = pending.pop() {
+            if !visited.insert(doc_id.clone()) || visited.len() > 64 {
+                continue;
+            }
+            let root = if path.trim().is_empty() {
+                format!("projects/{doc_id}")
+            } else {
+                path.trim().trim_matches('/').to_string()
+            };
+            let repo =
+                match ProjectRepo::new(Box::new(BrowserStorage::new(self.storage.clone())), root) {
+                    Ok(repo) => repo,
+                    Err(error) => {
+                        self.nested_error = Some(format!("{doc_id}: {error}"));
+                        continue;
+                    }
+                };
+            match repo.load() {
+                Ok(Some(loaded)) => {
+                    let child = loaded.project;
+                    for nested in &child.subprojects {
+                        pending.push((nested.doc_id.clone(), nested.path.clone()));
+                    }
+                    self.nested_docs.insert(doc_id, child);
+                }
+                Ok(None) => {
+                    if self.nested_error.is_none() {
+                        self.nested_error = Some(format!("{doc_id}: 未找到 project.json"));
+                    }
+                }
+                Err(error) => {
+                    self.nested_error = Some(format!("{doc_id}: {error}"));
+                }
+            }
+        }
+    }
+
+    fn flattened_project(&self) -> Result<Project, String> {
+        if self.project.subprojects.is_empty() {
+            return Ok(self.project.clone());
+        }
+        let mut source = MapSource::new();
+        for child in self.nested_docs.values() {
+            source.insert(child.clone());
+        }
+        flatten_project(&self.project, &source).map_err(|error| error.to_string())
+    }
+
+    fn project_range(&self) -> Result<RenderRange, RenderError> {
+        let project = self.flattened_project().map_err(RenderError::Nested)?;
+        RenderRange::whole_project(&project).ok_or(RenderError::EmptyRange)
     }
 
     fn selected_clip(&self) -> Option<(String, String)> {
@@ -697,9 +777,73 @@ impl App {
         if self.mixer_open && self.shell.dialog.is_none() {
             mixer::paint_mixer(&self.mixer, self.mixer_rect(), &mut list);
         }
+        if self.nested_open && self.shell.dialog.is_none() {
+            self.paint_nested(&mut list);
+        }
         self.paint_presence(&mut list);
         self.draw(&list)?;
         self.update_a11y()
+    }
+
+    fn paint_nested(&self, list: &mut PaintList) {
+        let layout = self.shell.layout;
+        let loaded = self
+            .project
+            .subprojects
+            .iter()
+            .filter(|placement| self.nested_docs.contains_key(&placement.doc_id))
+            .count();
+        let total = self.project.subprojects.len();
+        let height = 54.0 + (total.min(6) as f32) * 18.0;
+        let panel = Rect::new(
+            24.0,
+            layout.transport.max_y() + 16.0,
+            520.0,
+            height.max(86.0),
+        );
+        list.push(PaintCmd::rect(panel, Color::rgba(0x16, 0x1a, 0x1e, 235)));
+        list.push(PaintCmd::text(
+            Point::new(panel.x + 12.0, panel.y + 18.0),
+            format!("嵌套 live · {loaded}/{total} 已加载（N 关闭）"),
+            12.0,
+            Color::rgb(0xd8, 0xde, 0xe9),
+        ));
+        let mut y = panel.y + 40.0;
+        for placement in self.project.subprojects.iter().take(6) {
+            let status = if self.nested_docs.contains_key(&placement.doc_id) {
+                "已加载"
+            } else {
+                "缺失"
+            };
+            list.push(PaintCmd::text(
+                Point::new(panel.x + 12.0, y),
+                format!(
+                    "{status} · {} · {} · loop {}",
+                    placement.doc_id,
+                    if placement.path.is_empty() {
+                        "(默认)"
+                    } else {
+                        placement.path.as_str()
+                    },
+                    placement.loop_count
+                ),
+                10.5,
+                if status == "已加载" {
+                    Color::rgb(0x9a, 0xc8, 0xb0)
+                } else {
+                    Color::rgb(0xe0, 0x9a, 0x7a)
+                },
+            ));
+            y += 18.0;
+        }
+        if let Some(error) = self.nested_error.as_deref() {
+            list.push(PaintCmd::text(
+                Point::new(panel.x + 12.0, panel.max_y() - 8.0),
+                format!("E_MISSING_SUBPROJECT · {error}"),
+                10.0,
+                Color::rgb(0xe0, 0x7a, 0x5f),
+            ));
+        }
     }
 
     fn paint_presence(&self, list: &mut PaintList) {
@@ -882,6 +1026,28 @@ impl App {
                 self.shell.set_status(format!("导出失败：{error:?}"));
                 self.render_now();
             }
+            return;
+        }
+        if !modifiers.command() && key.eq_ignore_ascii_case("n") && self.shell.dialog.is_none() {
+            self.nested_open = !self.nested_open;
+            self.reload_nested_docs();
+            let loaded = self
+                .project
+                .subprojects
+                .iter()
+                .filter(|placement| self.nested_docs.contains_key(&placement.doc_id))
+                .count();
+            let total = self.project.subprojects.len();
+            let error = self
+                .nested_error
+                .as_ref()
+                .map_or(String::new(), |error| format!(" · {error}"));
+            self.shell.set_status(if self.nested_open {
+                format!("嵌套 live · {loaded}/{total} 已加载{error}")
+            } else {
+                "已关闭嵌套面板".to_string()
+            });
+            self.render_now();
             return;
         }
         if !modifiers.command() && key.eq_ignore_ascii_case("m") && self.shell.dialog.is_none() {
@@ -1854,7 +2020,7 @@ impl App {
         let Some(node) = self.audio_worklet.as_ref() else {
             return Ok(false);
         };
-        if self.project_uses_sf2() {
+        if self.project_uses_sf2() || !self.project.subprojects.is_empty() {
             return Ok(false);
         }
         if let Some(context) = self.audio_context.as_ref() {
@@ -1907,7 +2073,7 @@ impl App {
         if !self.audio_worklet_realtime {
             return Ok(false);
         }
-        if self.project_uses_sf2() {
+        if self.project_uses_sf2() || !self.project.subprojects.is_empty() {
             return Ok(false);
         }
         let project = serde_json::to_string(&self.project).map_err(js_error)?;
@@ -1970,10 +2136,11 @@ impl App {
         range: RenderRange,
         options: RenderOptions,
     ) -> Result<AudioRender, RenderError> {
+        let project = self.flattened_project().map_err(RenderError::Nested)?;
         if self.asset_library.is_empty() {
-            render_project(&self.project, range, options)
+            render_project(&project, range, options)
         } else {
-            render_project_with_assets(&self.project, range, options, &self.asset_library)
+            render_project_with_assets(&project, range, options, &self.asset_library)
         }
     }
 
@@ -1993,6 +2160,7 @@ impl App {
                 let short = asset.get(..8).unwrap_or(asset);
                 format!("E_MISSING_PRESET · {track} · {short}… · {bank}:{program}")
             }
+            RenderError::Nested(message) => format!("E_MISSING_SUBPROJECT · {message}"),
             other => format!("音频渲染失败：{other}"),
         });
     }
@@ -2000,10 +2168,13 @@ impl App {
     /// Renders the whole project and downloads a WAV through a temporary blob
     /// URL. The 60-second limit keeps the current main-thread render bounded.
     fn export_wav(&mut self) -> Result<(), JsValue> {
-        let Some(range) = RenderRange::whole_project(&self.project) else {
-            self.shell.set_status("工程没有可导出的片段");
-            self.render_now();
-            return Ok(());
+        let range = match self.project_range() {
+            Ok(range) => range,
+            Err(error) => {
+                self.report_audio_error(&error);
+                self.render_now();
+                return Ok(());
+            }
         };
         let options = RenderOptions::new(daw_audio_host::DEFAULT_SAMPLE_RATE, 60.0);
         let rendered = match self.render_audio(range, options) {
@@ -2342,10 +2513,13 @@ impl App {
         if self.audio_active() {
             return Ok(());
         }
-        let Some(project_range) = RenderRange::whole_project(&self.project) else {
-            self.shell.transport.playing = false;
-            self.shell.set_status("工程没有可播放的片段");
-            return Ok(());
+        let project_range = match self.project_range() {
+            Ok(range) => range,
+            Err(error) => {
+                self.shell.transport.playing = false;
+                self.report_audio_error(&error);
+                return Ok(());
+            }
         };
         let start = self.shell.transport.position_ticks;
         if start >= project_range.end_tick {
@@ -2700,6 +2874,8 @@ fn is_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
             | "V"
             | "m"
             | "M"
+            | "n"
+            | "N"
     ) || (modifiers.command()
         && (key.eq_ignore_ascii_case("s")
             || key.eq_ignore_ascii_case("o")
