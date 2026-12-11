@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod sf2;
+
 use std::f32::consts::TAU;
 
 use daw_model::TempoMap;
@@ -172,17 +174,25 @@ pub struct Transport {
 pub struct Engine {
     pub sample_rate: u32,
     pub tempo: TempoMap,
-    pub instrument: SineInstrument,
+    pub instrument: Box<dyn Instrument>,
     pub transport: Transport,
 }
 
 impl Engine {
     #[must_use]
     pub fn new(sample_rate: u32) -> Self {
+        Self::with_instrument(sample_rate, Box::new(SineInstrument::new(sample_rate, 16)))
+    }
+
+    /// Creates an engine with a caller-supplied instrument. The instrument is
+    /// prepared once at the fixed engine block size.
+    #[must_use]
+    pub fn with_instrument(sample_rate: u32, mut instrument: Box<dyn Instrument>) -> Self {
+        instrument.prepare(sample_rate, BLOCK);
         Self {
             sample_rate,
             tempo: TempoMap::default(),
-            instrument: SineInstrument::new(sample_rate, 16),
+            instrument,
             transport: Transport::default(),
         }
     }

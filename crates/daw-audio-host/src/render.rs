@@ -8,10 +8,13 @@
 //! SoundFont loading, effects, PDC and nested subprojects are intentionally
 //! outside this module (see `docs/M4.md`).
 
+use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_4;
+use std::sync::Arc;
 
-use daw_dsp::{Engine, Instrument, NoteOff, NoteOn, BLOCK};
-use daw_model::{Clip, Project, TempoMap, Track, TrackType};
+use daw_dsp::sf2::Sf2Bank;
+use daw_dsp::{Engine, NoteOff, NoteOn, BLOCK};
+use daw_model::{Clip, InstrumentRef, Project, TempoMap, Track, TrackType};
 
 /// Default engine sample rate.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -48,6 +51,60 @@ impl RenderRange {
             .max()
             .unwrap_or(3_840);
         Self::new(0, end)
+    }
+}
+
+/// Parsed assets available to the renderer, keyed by content hash.
+///
+/// The library deliberately owns parsed banks behind `Arc` so every track
+/// that references the same SF2 shares the sample data and preset tables.
+#[derive(Debug, Clone, Default)]
+pub struct AssetLibrary {
+    sf2: HashMap<String, Arc<Sf2Bank>>,
+}
+
+impl AssetLibrary {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a parsed soundfont under its content hash.
+    pub fn insert_sf2(&mut self, sha256: impl Into<String>, bank: Sf2Bank) -> Option<Arc<Sf2Bank>> {
+        self.sf2.insert(sha256.into(), Arc::new(bank))
+    }
+
+    /// Registers an already shared soundfont.
+    pub fn insert_sf2_shared(
+        &mut self,
+        sha256: impl Into<String>,
+        bank: Arc<Sf2Bank>,
+    ) -> Option<Arc<Sf2Bank>> {
+        self.sf2.insert(sha256.into(), bank)
+    }
+
+    #[must_use]
+    pub fn get_sf2(&self, sha256: &str) -> Option<&Sf2Bank> {
+        self.sf2.get(sha256).map(AsRef::as_ref)
+    }
+
+    #[must_use]
+    pub fn contains_sf2(&self, sha256: &str) -> bool {
+        self.sf2.contains_key(sha256)
+    }
+
+    #[must_use]
+    pub fn sf2_count(&self) -> usize {
+        self.sf2.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sf2.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.sf2.clear();
     }
 }
 
@@ -159,13 +216,52 @@ pub enum RenderError {
     InvalidSampleRate,
     #[error("render is too long: {frames} frames exceed {limit}")]
     TooLong { frames: u64, limit: u64 },
+    #[error("track {track} references missing asset {asset}")]
+    MissingAsset { track: String, asset: String },
+    #[error("track {track} preset {bank}:{program} is missing from asset {asset}")]
+    MissingPreset {
+        track: String,
+        asset: String,
+        bank: u16,
+        program: u16,
+    },
+    #[error("track {track} uses unsupported instrument kind {kind}")]
+    UnsupportedInstrument { track: String, kind: String },
 }
 
 /// Renders the requested tick range using the deterministic sine fallback.
+///
+/// This compatibility entry point ignores project instruments and is used by
+/// tests, diagnostics and the pre-import browser audition. New code should
+/// call [`render_project_with_assets`] so missing SF2 assets are visible.
 pub fn render_project(
     project: &Project,
     range: RenderRange,
     options: RenderOptions,
+) -> Result<AudioRender, RenderError> {
+    render_project_inner(project, range, options, None)
+}
+
+/// Renders the requested tick range with parsed instruments.
+///
+/// Every MIDI track whose `InstrumentRef.kind` is `sf2` must resolve to an
+/// asset in `assets` and to a preset in that bank. A missing asset or preset
+/// is returned as an error instead of silently falling back to the sine
+/// preview; callers can show `E_MISSING_ASSET` and keep the timeline editable.
+pub fn render_project_with_assets(
+    project: &Project,
+    range: RenderRange,
+    options: RenderOptions,
+    assets: &AssetLibrary,
+) -> Result<AudioRender, RenderError> {
+    render_project_inner(project, range, options, Some(assets))
+}
+
+fn render_project_inner(
+    project: &Project,
+    range: RenderRange,
+    options: RenderOptions,
+    assets: Option<&AssetLibrary>,
 ) -> Result<AudioRender, RenderError> {
     if range.end_tick <= range.start_tick {
         return Err(RenderError::EmptyRange);
@@ -201,12 +297,14 @@ pub fn render_project(
         if track.track_type != TrackType::Midi || track.mute || (any_solo && !track.solo) {
             continue;
         }
+        let instrument = resolve_instrument(track, assets)?;
         render_track(
             &project.tempo,
             track,
             range,
             start_frame,
             options.sample_rate,
+            instrument,
             &mut output,
         );
     }
@@ -217,6 +315,66 @@ pub fn render_project(
         sample_rate: options.sample_rate,
         channels: CHANNELS,
         samples: output,
+    })
+}
+
+/// Instrument choice for one track, borrowed from an `AssetLibrary`.
+#[derive(Debug, Clone, Copy)]
+enum InstrumentSpec<'a> {
+    Sine,
+    Sf2 {
+        bank: &'a Sf2Bank,
+        bank_number: u16,
+        program: u16,
+    },
+}
+
+fn resolve_instrument<'a>(
+    track: &Track,
+    assets: Option<&'a AssetLibrary>,
+) -> Result<InstrumentSpec<'a>, RenderError> {
+    let Some(reference) = track.instrument.as_ref() else {
+        return Ok(InstrumentSpec::Sine);
+    };
+    let kind = reference.kind.to_ascii_lowercase();
+    match kind.as_str() {
+        "sine" | "" => Ok(InstrumentSpec::Sine),
+        "sf2" => resolve_sf2_instrument(track, reference, assets),
+        _ => Err(RenderError::UnsupportedInstrument {
+            track: track.id.clone(),
+            kind: reference.kind.clone(),
+        }),
+    }
+}
+
+fn resolve_sf2_instrument<'a>(
+    track: &Track,
+    reference: &InstrumentRef,
+    assets: Option<&'a AssetLibrary>,
+) -> Result<InstrumentSpec<'a>, RenderError> {
+    // Compatibility mode used by `render_project`: no asset library means
+    // the caller explicitly asked for the sine preview.
+    let Some(assets) = assets else {
+        return Ok(InstrumentSpec::Sine);
+    };
+    let Some(bank) = assets.get_sf2(&reference.asset) else {
+        return Err(RenderError::MissingAsset {
+            track: track.id.clone(),
+            asset: reference.asset.clone(),
+        });
+    };
+    if !bank.contains(reference.bank, reference.program) {
+        return Err(RenderError::MissingPreset {
+            track: track.id.clone(),
+            asset: reference.asset.clone(),
+            bank: reference.bank,
+            program: reference.program,
+        });
+    }
+    Ok(InstrumentSpec::Sf2 {
+        bank,
+        bank_number: reference.bank,
+        program: reference.program,
     })
 }
 
@@ -234,6 +392,7 @@ fn render_track(
     range: RenderRange,
     start_frame: u64,
     sample_rate: u32,
+    instrument: InstrumentSpec<'_>,
     output: &mut [f32],
 ) {
     let gain = db_to_gain(track.gain_db);
@@ -251,6 +410,7 @@ fn render_track(
             gain,
             left,
             right,
+            instrument,
             output,
         );
     }
@@ -266,6 +426,7 @@ fn render_clip(
     gain: f32,
     left: f32,
     right: f32,
+    instrument: InstrumentSpec<'_>,
     output: &mut [f32],
 ) {
     let clip_end = clip.start.saturating_add(clip.length);
@@ -309,7 +470,19 @@ fn render_clip(
         return;
     }
     events.sort_by_key(|event| (event.frame, if event.on { 1 } else { 0 }, event.pitch));
-    let mut engine = Engine::new(sample_rate);
+    let mut engine = match instrument {
+        InstrumentSpec::Sine => Engine::new(sample_rate),
+        InstrumentSpec::Sf2 {
+            bank,
+            bank_number,
+            program,
+        } => {
+            let Ok(sf2) = bank.create_instrument(bank_number, program, 256) else {
+                return;
+            };
+            Engine::with_instrument(sample_rate, Box::new(sf2))
+        }
+    };
     engine.tempo = tempo.clone();
     engine.play();
     let clip_gain = gain * db_to_gain(clip.gain_db);
@@ -434,5 +607,112 @@ mod tests {
         let error =
             render_project(&project, range(10, 20), RenderOptions::new(0, 1.0)).unwrap_err();
         assert_eq!(error, RenderError::InvalidSampleRate);
+    }
+
+    #[test]
+    fn strict_render_reports_missing_asset() {
+        let project = Project::demo();
+        let assets = AssetLibrary::new();
+        let error =
+            render_project_with_assets(&project, range(0, 480), RenderOptions::default(), &assets)
+                .unwrap_err();
+        assert_eq!(
+            error,
+            RenderError::MissingAsset {
+                track: "trk_drums".into(),
+                asset: "0".repeat(64),
+            }
+        );
+    }
+
+    #[test]
+    fn sine_instrument_still_plays_without_assets() {
+        let mut project = Project::demo();
+        project.tracks[0].instrument = Some(InstrumentRef {
+            kind: "sine".into(),
+            asset: String::new(),
+            bank: 0,
+            program: 0,
+        });
+        let rendered = render_project_with_assets(
+            &project,
+            range(0, 480),
+            RenderOptions::default(),
+            &AssetLibrary::new(),
+        )
+        .unwrap();
+        assert!(rendered.peak() > 0.01);
+    }
+
+    #[test]
+    fn unsupported_instrument_kind_is_reported() {
+        let mut project = Project::demo();
+        project.tracks[0].instrument = Some(InstrumentRef {
+            kind: "neural".into(),
+            asset: String::new(),
+            bank: 0,
+            program: 0,
+        });
+        let error = render_project_with_assets(
+            &project,
+            range(0, 480),
+            RenderOptions::default(),
+            &AssetLibrary::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            RenderError::UnsupportedInstrument {
+                track: "trk_drums".into(),
+                kind: "neural".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn compatibility_render_keeps_sine_fallback() {
+        let project = Project::demo();
+        let rendered = render_project(&project, range(0, 480), RenderOptions::default()).unwrap();
+        assert!(rendered.peak() > 0.01);
+    }
+
+    #[test]
+    fn sf2_asset_renders_the_demo_notes() {
+        let mut project = Project::demo();
+        project.tracks[0].instrument.as_mut().unwrap().bank = 0;
+        let bank = Sf2Bank::from_bytes(include_bytes!("../tests/fixtures/test.sf2")).unwrap();
+        let mut assets = AssetLibrary::new();
+        assets.insert_sf2("0".repeat(64), bank);
+        let rendered = render_project_with_assets(
+            &project,
+            range(0, 3_840),
+            RenderOptions::default(),
+            &assets,
+        )
+        .unwrap();
+        assert!(
+            rendered.peak() > 0.01,
+            "SF2 tracks should not fall back to silence"
+        );
+    }
+
+    #[test]
+    fn sf2_missing_preset_is_reported() {
+        let project = Project::demo();
+        let bank = Sf2Bank::from_bytes(include_bytes!("../tests/fixtures/test.sf2")).unwrap();
+        let mut assets = AssetLibrary::new();
+        assets.insert_sf2("0".repeat(64), bank);
+        let error =
+            render_project_with_assets(&project, range(0, 480), RenderOptions::default(), &assets)
+                .unwrap_err();
+        assert_eq!(
+            error,
+            RenderError::MissingPreset {
+                track: "trk_drums".into(),
+                asset: "0".repeat(64),
+                bank: 128,
+                program: 0,
+            }
+        );
     }
 }

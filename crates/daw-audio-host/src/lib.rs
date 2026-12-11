@@ -10,9 +10,10 @@
 
 pub mod render;
 
+pub use daw_dsp::sf2::{Sf2Bank, Sf2Error, Sf2Preset};
 pub use render::{
-    render_project, AudioRender, RenderError, RenderOptions, RenderRange, CHANNELS,
-    DEFAULT_MAX_SECONDS, DEFAULT_SAMPLE_RATE,
+    render_project, render_project_with_assets, AssetLibrary, AudioRender, RenderError,
+    RenderOptions, RenderRange, CHANNELS, DEFAULT_MAX_SECONDS, DEFAULT_SAMPLE_RATE,
 };
 
 use std::collections::VecDeque;

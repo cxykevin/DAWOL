@@ -16,18 +16,23 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    AudioBufferSourceNode, AudioContext, AudioContextState, BroadcastChannel,
-    CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlElement, HtmlInputElement,
-    KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, WheelEvent,
+    AudioBufferSourceNode, AudioContext, AudioContextState, Blob, BroadcastChannel,
+    CanvasRenderingContext2d, Event, HtmlAnchorElement, HtmlCanvasElement, HtmlElement,
+    HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent, PointerEvent, Url, WheelEvent,
 };
 
-use daw_audio_host::{render_project, RenderOptions, RenderRange};
+use daw_audio_host::{
+    render_project, render_project_with_assets, AssetLibrary, AudioRender, RenderError,
+    RenderOptions, RenderRange, Sf2Bank,
+};
 use daw_collab::{CollabDoc, NoteOp};
 use daw_collab_ui::{CollabView, ConnectionState, PeerColor, PeerPresence, Selection};
-use daw_model::{Note, Project, PPQ};
+use daw_model::{AssetKind, AssetRef, InstrumentRef, Note, Project, PPQ};
 use daw_pianoroll::{PianoRoll, Tool, Viewport as RollViewport};
 use daw_storage::ProjectRepo;
 use daw_ui::{
@@ -156,6 +161,9 @@ struct App {
     audio_source: Option<AudioBufferSourceNode>,
     audio_end_tick: Option<u64>,
     audio_unavailable: bool,
+    asset_library: AssetLibrary,
+    sf2_input: Option<HtmlInputElement>,
+    sf2_input_cb: Option<Closure<dyn FnMut(Event)>>,
     key_cb: Option<Closure<dyn FnMut(KeyboardEvent)>>,
     pointer_down_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
     pointer_move_cb: Option<Closure<dyn FnMut(PointerEvent)>>,
@@ -271,6 +279,9 @@ impl App {
             audio_source: None,
             audio_end_tick: None,
             audio_unavailable: false,
+            asset_library: AssetLibrary::new(),
+            sf2_input: None,
+            sf2_input_cb: None,
             key_cb: None,
             pointer_down_cb: None,
             pointer_move_cb: None,
@@ -660,6 +671,17 @@ impl App {
                 }
                 "Enter" => self.save_text_editor(),
                 _ => {}
+            }
+            return;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("i") {
+            self.choose_sf2();
+            return;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("e") {
+            if let Err(error) = self.export_wav() {
+                self.shell.set_status(format!("导出失败：{error:?}"));
+                self.render_now();
             }
             return;
         }
@@ -1085,6 +1107,182 @@ impl App {
         }
     }
 
+    /// Opens the hidden local-file picker used for SF2 import.
+    fn choose_sf2(&mut self) {
+        if let Some(input) = self.sf2_input.as_ref() {
+            input.click();
+        } else {
+            self.shell.set_status("SF2 文件选择器不可用");
+        }
+    }
+
+    /// Parses and binds a local SF2 file to the selected MIDI track.
+    ///
+    /// The parsed bank lives in memory for this session. Persisting the
+    /// original bytes to OPFS/WebDAV is the next M4 asset-cache batch; the
+    /// project JSON already records the content hash and bank/program pair.
+    fn import_sf2_bytes(&mut self, bytes: Vec<u8>) {
+        let bank = match Sf2Bank::from_bytes(&bytes) {
+            Ok(bank) => bank,
+            Err(error) => {
+                self.shell.set_status(format!("SF2 导入失败：{error}"));
+                self.render_now();
+                return;
+            }
+        };
+        let Some(preset) = bank.presets().first().cloned() else {
+            self.shell.set_status("SF2 没有预设");
+            return;
+        };
+        let probe = bank.probe(
+            preset.bank,
+            preset.program,
+            daw_audio_host::DEFAULT_SAMPLE_RATE,
+        );
+        let probe_note = match probe {
+            Ok(peak) if peak > 1e-4 => format!("试听峰值 {peak:.2}"),
+            Ok(_) => "试听无音频".to_string(),
+            Err(error) => format!("试听失败：{error}"),
+        };
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let bytes_len = bytes.len() as u64;
+        let preset_count = bank.presets().len();
+        self.asset_library.insert_sf2(sha256.clone(), bank);
+        if !self
+            .project
+            .assets
+            .iter()
+            .any(|asset| asset.sha256 == sha256)
+        {
+            self.project.assets.push(AssetRef {
+                sha256: sha256.clone(),
+                kind: AssetKind::Sf2,
+                bytes: bytes_len,
+                license: None,
+            });
+        }
+        let track_index = self
+            .shell
+            .selected_track
+            .filter(|index| {
+                self.project
+                    .tracks
+                    .get(*index)
+                    .is_some_and(|track| track.track_type == daw_model::TrackType::Midi)
+            })
+            .or_else(|| {
+                self.project
+                    .tracks
+                    .iter()
+                    .position(|track| track.track_type == daw_model::TrackType::Midi)
+            });
+        let Some(track_index) = track_index else {
+            self.shell.set_status("没有可绑定 SF2 的 MIDI 轨");
+            return;
+        };
+        let track_name = self.project.tracks[track_index].name.clone();
+        self.project.tracks[track_index].instrument = Some(InstrumentRef {
+            kind: "sf2".to_string(),
+            asset: sha256,
+            bank: preset.bank,
+            program: preset.program,
+        });
+        self.audio_unavailable = false;
+        if self.audio_source.is_some() {
+            self.stop_audio();
+        }
+        self.shell.set_status(format!(
+            "已加载 SF2 · {preset_count} 预设 · 绑定 {track_name} · {}:{} {} · {probe_note}",
+            preset.bank, preset.program, preset.name
+        ));
+        if self.shell.transport.playing {
+            self.sync_audio();
+        }
+        self.render_now();
+    }
+
+    fn render_audio(
+        &self,
+        range: RenderRange,
+        options: RenderOptions,
+    ) -> Result<AudioRender, RenderError> {
+        if self.asset_library.is_empty() {
+            render_project(&self.project, range, options)
+        } else {
+            render_project_with_assets(&self.project, range, options, &self.asset_library)
+        }
+    }
+
+    fn report_audio_error(&mut self, error: &RenderError) {
+        self.shell.transport.playing = false;
+        self.shell.set_status(match error {
+            RenderError::MissingAsset { track, asset } => {
+                let short = asset.get(..8).unwrap_or(asset);
+                format!("E_MISSING_ASSET · {track} · {short}…")
+            }
+            RenderError::MissingPreset {
+                track,
+                asset,
+                bank,
+                program,
+            } => {
+                let short = asset.get(..8).unwrap_or(asset);
+                format!("E_MISSING_PRESET · {track} · {short}… · {bank}:{program}")
+            }
+            other => format!("音频渲染失败：{other}"),
+        });
+    }
+
+    /// Renders the whole project and downloads a WAV through a temporary blob
+    /// URL. The 60-second limit keeps the current main-thread render bounded.
+    fn export_wav(&mut self) -> Result<(), JsValue> {
+        let Some(range) = RenderRange::whole_project(&self.project) else {
+            self.shell.set_status("工程没有可导出的片段");
+            self.render_now();
+            return Ok(());
+        };
+        let options = RenderOptions::new(daw_audio_host::DEFAULT_SAMPLE_RATE, 60.0);
+        let rendered = match self.render_audio(range, options) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                self.report_audio_error(&error);
+                self.render_now();
+                return Ok(());
+            }
+        };
+        if rendered.is_silent() {
+            self.shell.set_status("工程无可导出的音频");
+            self.render_now();
+            return Ok(());
+        }
+        let wav = rendered.to_wav_bytes();
+        let array = js_sys::Uint8Array::from(wav.as_slice());
+        let parts = js_sys::Array::new();
+        parts.push(&array);
+        let blob = Blob::new_with_u8_array_sequence(parts.as_ref())?;
+        let url = Url::create_object_url_with_blob(&blob)?;
+        let document = self
+            .window
+            .document()
+            .ok_or_else(|| JsValue::from_str("document unavailable"))?;
+        let anchor: HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
+        anchor.set_href(&url);
+        anchor.set_download("dawol-export.wav");
+        if let Some(body) = document.body() {
+            body.append_child(&anchor)?;
+        }
+        anchor.click();
+        anchor.remove();
+        let _ = Url::revoke_object_url(&url);
+        self.shell.set_status(format!(
+            "已导出 WAV · {:.1} 秒 · {} KB",
+            rendered.duration_seconds(),
+            wav.len() / 1024
+        ));
+        self.render_now();
+        Ok(())
+    }
+
     fn handle_effect(&mut self, effect: ShellEffect) {
         match effect {
             ShellEffect::Open => self.open_project(),
@@ -1404,15 +1602,13 @@ impl App {
             self.shell.transport.playing = false;
             return Ok(());
         };
-        let rendered =
-            match render_project(&self.project, range, RenderOptions::new(sample_rate, 30.0)) {
-                Ok(rendered) => rendered,
-                Err(error) => {
-                    self.shell.set_status(format!("音频渲染失败：{error}"));
-                    self.shell.transport.playing = false;
-                    return Ok(());
-                }
-            };
+        let rendered = match self.render_audio(range, RenderOptions::new(sample_rate, 30.0)) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                self.report_audio_error(&error);
+                return Ok(());
+            }
+        };
         if rendered.is_silent() {
             self.shell.transport.playing = false;
             self.shell.set_status("没有可播放的音符");
@@ -1566,7 +1762,12 @@ impl App {
 
         let click_app = app.clone();
         let click_cb = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
-            click_app.borrow_mut().on_document_click(&event);
+            // A synthetic click from `input.click()` / `anchor.click()` is
+            // dispatched while the caller still holds the app borrow. Skip
+            // re-entrant handling instead of panicking in RefCell::borrow_mut.
+            if let Ok(mut app) = click_app.try_borrow_mut() {
+                app.on_document_click(&event);
+            }
         });
         if let Some(document) = app.borrow().window.document() {
             document
@@ -1585,6 +1786,50 @@ impl App {
             .window
             .set_onresize(Some(resize_cb.as_ref().unchecked_ref()));
         app.borrow_mut().resize_cb = Some(resize_cb);
+
+        let sf2_app = app.clone();
+        let document = app
+            .borrow()
+            .window
+            .document()
+            .ok_or_else(|| JsValue::from_str("document unavailable"))?;
+        let input: HtmlInputElement = document.create_element("input")?.dyn_into()?;
+        input.set_id("dawol-sf2-input");
+        input.set_type("file");
+        input.set_accept(".sf2,.sf3,audio/x-soundfont");
+        input.set_attribute("style", "display:none")?;
+        if let Some(body) = document.body() {
+            body.append_child(&input)?;
+        }
+        let input_cb = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            let app = sf2_app.clone();
+            let input = app.borrow().sf2_input.clone();
+            let Some(input) = input else {
+                return;
+            };
+            let Some(file) = input.files().and_then(|files| files.get(0)) else {
+                return;
+            };
+            input.set_value("");
+            let promise = file.array_buffer();
+            spawn_local(async move {
+                match JsFuture::from(promise).await {
+                    Ok(value) => {
+                        let bytes = js_sys::Uint8Array::new(&value).to_vec();
+                        app.borrow_mut().import_sf2_bytes(bytes);
+                    }
+                    Err(error) => {
+                        app.borrow_mut()
+                            .shell
+                            .set_status(format!("读取 SF2 失败：{error:?}"));
+                    }
+                }
+            });
+        });
+        input.add_event_listener_with_callback("change", input_cb.as_ref().unchecked_ref())?;
+        app.borrow_mut().sf2_input = Some(input);
+        app.borrow_mut().sf2_input_cb = Some(input_cb);
+
         Ok(())
     }
 
@@ -1630,6 +1875,8 @@ fn is_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     ) || (modifiers.command()
         && (key.eq_ignore_ascii_case("s")
             || key.eq_ignore_ascii_case("o")
+            || key.eq_ignore_ascii_case("e")
+            || key.eq_ignore_ascii_case("i")
             || key.eq_ignore_ascii_case("z")
             || key.eq_ignore_ascii_case("v")))
 }
