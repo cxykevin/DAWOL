@@ -8,9 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod expr;
+
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+
+pub use expr::{bake, BakeContext, ExprError, ParsedExpression, DEFAULT_BAKE_STEP};
 
 /// Capability granted to a user script or MCP tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
