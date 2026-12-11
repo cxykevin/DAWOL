@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fx;
 pub mod sf2;
 
 use std::f32::consts::TAU;

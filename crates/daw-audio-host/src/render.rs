@@ -4,14 +4,15 @@
 //!
 //! The renderer uses the same `daw-dsp` fixed-block engine as the future
 //! real-time path.  It supports MIDI tracks, the project tempo map, track
-//! mute/solo/gain/pan, clip gain and the built-in sine fallback instrument.
-//! SoundFont loading, effects, PDC and nested subprojects are intentionally
+//! mute/solo/gain/pan, clip gain, built-in insert effects with per-track PDC
+//! and the built-in sine/SF2 instruments. Nested subprojects are intentionally
 //! outside this module (see `docs/M4.md`).
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
 
+use daw_dsp::fx::FxChain;
 use daw_dsp::sf2::Sf2Bank;
 use daw_dsp::{Engine, NoteOff, NoteOn, BLOCK};
 use daw_model::{Clip, InstrumentRef, Project, TempoMap, Track, TrackType};
@@ -288,7 +289,8 @@ fn render_project_inner(
     if frames > limit {
         return Err(RenderError::TooLong { frames, limit });
     }
-    let mut output = vec![0.0_f32; usize::try_from(frames).unwrap_or(0) * CHANNELS];
+    let frame_count = usize::try_from(frames).unwrap_or(0);
+    let mut output = vec![0.0_f32; frame_count * CHANNELS];
     let any_solo = project
         .tracks
         .iter()
@@ -298,6 +300,7 @@ fn render_project_inner(
             continue;
         }
         let instrument = resolve_instrument(track, assets)?;
+        let mut track_output = vec![0.0_f32; frame_count * CHANNELS];
         render_track(
             &project.tempo,
             track,
@@ -305,11 +308,41 @@ fn render_project_inner(
             start_frame,
             options.sample_rate,
             instrument,
-            &mut output,
+            &mut track_output,
         );
+        let mut chain = FxChain::from_effects(&track.effects, options.sample_rate);
+        if !chain.is_empty() {
+            chain.process(&mut track_output);
+        }
+        let latency = usize::try_from(chain.latency_frames()).unwrap_or(0);
+        for frame in 0..frame_count {
+            let source = frame.saturating_add(latency);
+            if source >= frame_count {
+                break;
+            }
+            output[frame * CHANNELS] += track_output[source * CHANNELS];
+            output[frame * CHANNELS + 1] += track_output[source * CHANNELS + 1];
+        }
     }
+
+    let mut master_chain = FxChain::from_effects(&project.master.effects, options.sample_rate);
+    if !master_chain.is_empty() {
+        master_chain.process(&mut output);
+        let latency = usize::try_from(master_chain.latency_frames()).unwrap_or(0);
+        if latency > 0 {
+            let mut shifted = vec![0.0_f32; frame_count * CHANNELS];
+            for frame in 0..frame_count.saturating_sub(latency) {
+                shifted[frame * CHANNELS] = output[(frame + latency) * CHANNELS];
+                shifted[frame * CHANNELS + 1] = output[(frame + latency) * CHANNELS + 1];
+            }
+            output = shifted;
+        }
+    }
+
+    let master_gain = db_to_gain(project.master.gain_db);
+    let ceiling = db_to_gain(project.master.limiter_ceiling_db).clamp(0.001, 1.0);
     for sample in &mut output {
-        *sample = sample.clamp(-1.0, 1.0);
+        *sample = (*sample * master_gain).clamp(-ceiling, ceiling);
     }
     Ok(AudioRender {
         sample_rate: options.sample_rate,
@@ -529,7 +562,7 @@ fn db_to_gain(db: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use daw_model::{Project, TempoMap};
+    use daw_model::{Effect, EqEffect, LimiterEffect, Project, TempoMap};
 
     fn range(start: u64, end: u64) -> RenderRange {
         RenderRange::new(start, end).unwrap()
@@ -693,6 +726,50 @@ mod tests {
         assert!(
             rendered.peak() > 0.01,
             "SF2 tracks should not fall back to silence"
+        );
+    }
+
+    #[test]
+    fn track_eq_changes_the_render() {
+        let mut project = Project::demo();
+        let plain = render_project(&project, range(0, 3_840), RenderOptions::default()).unwrap();
+        project.tracks[0].effects.push(Effect::Eq(EqEffect {
+            low_gain_db: 12.0,
+            ..EqEffect::default()
+        }));
+        let boosted = render_project(&project, range(0, 3_840), RenderOptions::default()).unwrap();
+        assert!(boosted.peak() > plain.peak() * 1.1);
+    }
+
+    #[test]
+    fn pdc_aligns_track_with_lookahead_limiter() {
+        let mut project = Project::demo();
+        project.tracks[0].pan = -1.0;
+        let mut right = project.tracks[0].clone();
+        right.id = "trk_right".into();
+        right.pan = 1.0;
+        right.effects = vec![Effect::Limiter(LimiterEffect {
+            ceiling_db: 0.0,
+            lookahead_ms: 5.0,
+            release_ms: 20.0,
+            ..LimiterEffect::default()
+        })];
+        for clip in &mut right.clips {
+            for note in &mut clip.notes {
+                note.id.push_str("-right");
+            }
+        }
+        project.tracks.push(right);
+        let rendered = render_project(&project, range(0, 960), RenderOptions::default()).unwrap();
+        let onset = |channel: usize| {
+            (0..rendered.frames())
+                .find(|frame| rendered.samples[frame * CHANNELS + channel].abs() > 1e-4)
+        };
+        let left_onset = onset(0).expect("left track should sound");
+        let right_onset = onset(1).expect("right track should sound");
+        assert_eq!(
+            left_onset, right_onset,
+            "lookahead limiter must be compensated before mixing"
         );
     }
 

@@ -16,8 +16,9 @@ pub mod tempo;
 pub use command::{Command, UndoStack};
 pub use graph::{detect_subproject_cycle, validate_graph};
 pub use project::{
-    AssetKind, AssetRef, AutomationCurve, AutomationPoint, Clip, InstrumentRef, License, Master,
-    Note, Placement, Project, ProjectError, TimeMode, Track, TrackType,
+    AssetKind, AssetRef, AutomationCurve, AutomationPoint, Clip, CompressorEffect, Effect,
+    EqEffect, InstrumentRef, License, LimiterEffect, Master, Note, Placement, Project,
+    ProjectError, TimeMode, Track, TrackType,
 };
 pub use tempo::{TempoMap, TempoSegment};
 
