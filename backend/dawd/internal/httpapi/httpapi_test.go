@@ -177,8 +177,8 @@ func TestMcpToolsListAndProjectRead(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listed.Result.Tools) != 5 {
-		t.Fatalf("tools = %d, want 5", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 6 {
+		t.Fatalf("tools = %d, want 6", len(listed.Result.Tools))
 	}
 
 	readPayload := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project.read","arguments":{"docId":"demo"}}}`
@@ -282,6 +282,51 @@ func TestMcpDavPutConfirmationAndAudit(t *testing.T) {
 	}
 	if !strings.Contains(string(audit), `"tool":"dav.put"`) || !strings.Contains(string(audit), `"path":"files/new.txt"`) {
 		t.Fatalf("audit = %s", audit)
+	}
+}
+
+func TestMcpProjectPatchBaseVVAndIdempotency(t *testing.T) {
+	h, root := newHandlerRoot(t)
+	dir := filepath.Join(root, "projects", "demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "project.json"), []byte(`{"id":"demo","rev":1,"name":"one"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payload := func(base, key, name string) string {
+		return `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"project.patch","arguments":{"docId":"demo","project":{"id":"demo","name":"` + name + `"},"baseVV":"` + base + `","idempotencyKey":"` + key + `","confirm":true}}}`
+	}
+	headers := map[string]string{"X-DAWOL-Scopes": "project:rw"}
+	rec := serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(payload("1", "k1", "two")), headers)
+	if !strings.Contains(rec.Body.String(), `\"rev\":2`) {
+		t.Fatalf("project.patch response = %s", rec.Body.String())
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "project.json"))
+	if err != nil || !strings.Contains(string(body), `"name":"two"`) {
+		t.Fatalf("patched project = %s err=%v", body, err)
+	}
+
+	// Same idempotency key must replay the original rev without writing again.
+	rec = serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(payload("1", "k1", "ignored")), headers)
+	if !strings.Contains(rec.Body.String(), `\"rev\":2`) {
+		t.Fatalf("idempotent replay response = %s", rec.Body.String())
+	}
+	replayed, _ := os.ReadFile(filepath.Join(dir, "project.json"))
+	if strings.Contains(string(replayed), "ignored") {
+		t.Fatalf("idempotent replay rewrote project: %s", replayed)
+	}
+
+	// A stale baseVV must be rejected.
+	rec = serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(payload("1", "k2", "stale")), headers)
+	if !strings.Contains(rec.Body.String(), "baseVV conflict") {
+		t.Fatalf("stale baseVV response = %s", rec.Body.String())
+	}
+
+	noConfirm := `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"project.patch","arguments":{"docId":"demo","project":{"id":"demo"},"baseVV":"2","idempotencyKey":"k3","confirm":false}}}`
+	rec = serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(noConfirm), headers)
+	if !strings.Contains(rec.Body.String(), "confirmation required") {
+		t.Fatalf("no-confirm response = %s", rec.Body.String())
 	}
 }
 

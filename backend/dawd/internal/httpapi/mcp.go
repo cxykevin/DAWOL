@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -60,6 +61,12 @@ var mcpTools = []mcpTool{
 		Description: "Write a UTF-8 text resource. Requires confirm=true and the dav:rw scope.",
 		Scope:       "dav:rw",
 		InputSchema: json.RawMessage(`{"type":"object","required":["path","content","confirm"],"properties":{"path":{"type":"string"},"content":{"type":"string"},"confirm":{"type":"boolean"}},"additionalProperties":false}`),
+	},
+	{
+		Name:        "project.patch",
+		Description: "Replace a project document using baseVV, idempotencyKey and confirm=true.",
+		Scope:       "project:rw",
+		InputSchema: json.RawMessage(`{"type":"object","required":["docId","project","baseVV","idempotencyKey","confirm"],"properties":{"docId":{"type":"string"},"project":{"type":"object"},"baseVV":{"type":"string"},"idempotencyKey":{"type":"string"},"confirm":{"type":"boolean"}},"additionalProperties":false}`),
 	},
 }
 
@@ -239,6 +246,65 @@ func (s *server) runMCPTool(name string, args map[string]any) (string, error) {
 			"bytes": len(content),
 		})
 		return string(encoded), nil
+	case "project.patch":
+		docID, _ := args["docId"].(string)
+		project, _ := args["project"].(map[string]any)
+		baseVV, _ := args["baseVV"].(string)
+		key, _ := args["idempotencyKey"].(string)
+		confirm, _ := args["confirm"].(bool)
+		if !safeDocID(docID) {
+			return "", errors.New("invalid docId")
+		}
+		if !confirm {
+			return "", errors.New("confirmation required: set confirm=true")
+		}
+		if project == nil || strings.TrimSpace(baseVV) == "" || strings.TrimSpace(key) == "" {
+			return "", errors.New("project, baseVV and idempotencyKey are required")
+		}
+		if id, ok := project["id"].(string); ok && id != docID {
+			return "", errors.New("project id does not match docId")
+		}
+		cacheKey := docID + "\x00" + key
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if cached, ok := s.idempotency[cacheKey]; ok {
+			return cached, nil
+		}
+		full := filepath.Join(s.cfg.Root, "projects", docID, "project.json")
+		currentBytes, err := readLimited(full, mcpMaxFile)
+		if err != nil {
+			return "", err
+		}
+		var current map[string]any
+		if err := json.Unmarshal(currentBytes, &current); err != nil {
+			return "", errors.New("current project is not valid JSON")
+		}
+		currentRev := jsonRev(current["rev"])
+		wanted := strings.TrimPrefix(baseVV, "rev:")
+		if wanted != strconv.FormatUint(currentRev, 10) {
+			return "", errors.New("baseVV conflict")
+		}
+		project["rev"] = float64(currentRev + 1)
+		encoded, err := json.Marshal(project)
+		if err != nil {
+			return "", err
+		}
+		if len(encoded) > mcpMaxFile {
+			return "", errors.New("project exceeds MCP size limit")
+		}
+		if err := writeMCPFile(full, encoded); err != nil {
+			return "", err
+		}
+		rel := path.Join("projects", docID, "project.json")
+		if err := s.auditMCP("project.patch", rel, len(encoded)); err != nil {
+			return "", err
+		}
+		result, _ := json.Marshal(map[string]any{
+			"docId": docID,
+			"rev":   currentRev + 1,
+		})
+		s.idempotency[cacheKey] = string(result)
+		return string(result), nil
 	default:
 		return "", errors.New("tool is not implemented")
 	}
@@ -358,6 +424,21 @@ func readLimited(name string, max int64) ([]byte, error) {
 		return nil, errors.New("resource exceeds MCP size limit")
 	}
 	return os.ReadFile(name)
+}
+
+func jsonRev(value any) uint64 {
+	switch number := value.(type) {
+	case float64:
+		if number >= 0 && number <= float64(^uint64(0)) {
+			return uint64(number)
+		}
+	case json.Number:
+		parsed, err := strconv.ParseUint(number.String(), 10, 64)
+		if err == nil {
+			return parsed
+		}
+	}
+	return 0
 }
 
 func decodeID(raw json.RawMessage) any {

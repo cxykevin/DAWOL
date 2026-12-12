@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 
 	"github.com/cxykevin/dawol/backend/dawd/internal/dav"
 	"github.com/cxykevin/dawol/backend/shared"
@@ -28,6 +29,9 @@ type Config struct {
 
 type server struct {
 	cfg Config
+
+	mu          sync.Mutex
+	idempotency map[string]string
 }
 
 // New builds the dawd HTTP handler. The WebDAV root is created if missing.
@@ -45,7 +49,7 @@ func New(cfg Config) (http.Handler, error) {
 		return nil, fmt.Errorf("httpapi: create WebDAV root: %w", err)
 	}
 
-	s := &server{cfg: cfg}
+	s := &server{cfg: cfg, idempotency: make(map[string]string)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/version", s.handleVersion)
 	mux.HandleFunc("GET /livez", s.handleLivez)
