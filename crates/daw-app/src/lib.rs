@@ -2105,7 +2105,11 @@ impl App {
     }
 
     fn project_uses_sf2(&self) -> bool {
-        self.project.tracks.iter().any(|track| {
+        Self::project_has_sf2(&self.project)
+    }
+
+    fn project_has_sf2(project: &Project) -> bool {
+        project.tracks.iter().any(|track| {
             track
                 .instrument
                 .as_ref()
@@ -2237,7 +2241,7 @@ impl App {
         options: RenderOptions,
     ) -> Result<AudioRender, RenderError> {
         let project = self.flattened_project().map_err(RenderError::Nested)?;
-        if self.asset_library.is_empty() {
+        if self.asset_library.is_empty() && !Self::project_has_sf2(&project) {
             render_project(&project, range, options)
         } else {
             render_project_with_assets(&project, range, options, &self.asset_library)
