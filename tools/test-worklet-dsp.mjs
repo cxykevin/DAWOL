@@ -153,4 +153,20 @@ for (let index = 0; index < 128; index += 1) {
 }
 assert.ok(bridgePeak > 0.01, `worklet bridge peak=${bridgePeak}`);
 
+// PCM streaming: a non-final chunk keeps the processor alive, and an appended
+// final chunk is played before the worklet reports `ended`.
+const pcm = new registered();
+const firstChunk = new Float32Array(256).fill(0.25);
+const secondChunk = new Float32Array(256).fill(0.5);
+const pcmLeft = new Float32Array(128);
+const pcmRight = new Float32Array(128);
+pcm.onMessage({ type: "play", samples: firstChunk, end: false });
+pcm.process([], [[pcmLeft, pcmRight]]);
+assert.ok(Math.abs(pcmLeft[0] - 0.25) < 1e-6, `first chunk ${pcmLeft[0]}`);
+assert.equal(pcm.messages.some((message) => message.type === "ended"), false);
+pcm.onMessage({ type: "append", samples: secondChunk, end: true });
+pcm.process([], [[pcmLeft, pcmRight]]);
+assert.ok(Math.abs(pcmLeft[0] - 0.5) < 1e-6, `appended chunk ${pcmLeft[0]}`);
+assert.equal(pcm.messages.some((message) => message.type === "ended"), true);
+
 console.log("worklet DSP tests passed");

@@ -340,6 +340,8 @@ struct App {
     audio_param_sab: Option<JsValue>,
     worklet_msg_cb: Option<Closure<dyn FnMut(MessageEvent)>>,
     audio_end_tick: Option<u64>,
+    audio_chunk_end_tick: Option<u64>,
+    audio_chunk_project_end: Option<u64>,
     audio_unavailable: bool,
     asset_library: AssetLibrary,
     sf2_input: Option<HtmlInputElement>,
@@ -478,6 +480,8 @@ impl App {
             audio_param_sab: None,
             worklet_msg_cb: None,
             audio_end_tick: None,
+            audio_chunk_end_tick: None,
+            audio_chunk_project_end: None,
             audio_unavailable: false,
             asset_library: AssetLibrary::new(),
             sf2_input: None,
@@ -762,6 +766,7 @@ impl App {
         let elapsed = ((now - self.last_tick_ms) / 1000.0) as f32;
         self.last_tick_ms = now;
         self.advance_transport(elapsed);
+        self.maybe_append_audio_chunk();
         self.sync_audio();
         self.apply_remote_ops();
         let now_u64 = now as u64;
@@ -2064,6 +2069,8 @@ impl App {
                         app.audio_worklet_active = false;
                         app.audio_worklet_realtime = false;
                         app.audio_end_tick = None;
+                        app.audio_chunk_end_tick = None;
+                        app.audio_chunk_project_end = None;
                         app.shell.transport.playing = false;
                         app.shell.set_status("播放结束");
                         app.render_now();
@@ -2084,6 +2091,8 @@ impl App {
                         app.audio_worklet_active = false;
                         app.audio_worklet_realtime = false;
                         app.audio_end_tick = None;
+                        app.audio_chunk_end_tick = None;
+                        app.audio_chunk_project_end = None;
                         app.shell.transport.playing = false;
                         app.shell
                             .set_status(format!("AudioWorklet 实时 DSP 失败：{detail}"));
@@ -2199,40 +2208,115 @@ impl App {
         Ok(true)
     }
 
-    fn try_start_audio_worklet(
+    fn post_worklet_pcm(
         &mut self,
+        kind: &str,
         rendered: &AudioRender,
-        end: u64,
+        end: bool,
     ) -> Result<bool, JsValue> {
         let Some(node) = self.audio_worklet.as_ref() else {
             return Ok(false);
         };
-        if let Some(context) = self.audio_context.as_ref() {
-            if context.state() == AudioContextState::Suspended {
-                let _ = context.resume();
-            }
-        }
         let samples = js_sys::Float32Array::from(rendered.samples.as_slice());
         let message = js_sys::Object::new();
         js_sys::Reflect::set(
             &message,
             &JsValue::from_str("type"),
-            &JsValue::from_str("play"),
+            &JsValue::from_str(kind),
         )?;
         js_sys::Reflect::set(&message, &JsValue::from_str("samples"), &samples)?;
         js_sys::Reflect::set(
             &message,
-            &JsValue::from_str("frame"),
-            &JsValue::from_f64(0.0),
+            &JsValue::from_str("end"),
+            &JsValue::from_bool(end),
         )?;
+        if kind == "play" {
+            js_sys::Reflect::set(
+                &message,
+                &JsValue::from_str("frame"),
+                &JsValue::from_f64(0.0),
+            )?;
+        }
         let transfer = js_sys::Array::new();
         transfer.push(&samples.buffer());
         node.port()?
             .post_message_with_transferable(&message, &transfer)?;
+        Ok(true)
+    }
+
+    fn try_start_audio_worklet(
+        &mut self,
+        rendered: &AudioRender,
+        end: u64,
+        stream_end: bool,
+    ) -> Result<bool, JsValue> {
+        if let Some(context) = self.audio_context.as_ref() {
+            if context.state() == AudioContextState::Suspended {
+                let _ = context.resume();
+            }
+        }
+        if !self.post_worklet_pcm("play", rendered, stream_end)? {
+            return Ok(false);
+        }
         self.audio_worklet_active = true;
+        self.audio_worklet_realtime = false;
         self.audio_end_tick = Some(end);
         self.audio_unavailable = false;
         Ok(true)
+    }
+
+    /// Renders and appends the next 30-second PCM chunk when playback is
+    /// within five seconds of the buffered end. SF2 projects use this path
+    /// because their sample banks are not available inside the worklet.
+    fn maybe_append_audio_chunk(&mut self) {
+        if !self.audio_worklet_active || self.audio_worklet_realtime {
+            return;
+        }
+        let (Some(chunk_end), Some(project_end)) =
+            (self.audio_chunk_end_tick, self.audio_chunk_project_end)
+        else {
+            return;
+        };
+        if chunk_end >= project_end {
+            return;
+        }
+        let sample_rate = daw_audio_host::DEFAULT_SAMPLE_RATE;
+        let position = self.shell.transport.position_ticks;
+        let remaining_frames = self
+            .project
+            .tempo
+            .tick_to_frame(chunk_end, sample_rate)
+            .saturating_sub(self.project.tempo.tick_to_frame(position, sample_rate));
+        if remaining_frames > u64::from(sample_rate * 5) {
+            return;
+        }
+        let start = chunk_end;
+        let max_tick = self.project.tempo.frame_to_tick(
+            self.project
+                .tempo
+                .tick_to_frame(start, sample_rate)
+                .saturating_add(u64::from(sample_rate * 30)),
+            sample_rate,
+        );
+        let next_end = project_end.min(max_tick.max(start.saturating_add(1)));
+        let Some(range) = RenderRange::new(start, next_end) else {
+            return;
+        };
+        let mut rendered = match self.render_audio(range, RenderOptions::new(sample_rate, 30.0)) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                self.report_audio_error(&error);
+                return;
+            }
+        };
+        fade_pcm(&mut rendered);
+        let final_chunk = next_end >= project_end;
+        if self
+            .post_worklet_pcm("append", &rendered, final_chunk)
+            .is_ok()
+        {
+            self.audio_chunk_end_tick = Some(next_end);
+        }
     }
 
     fn render_audio(
@@ -2644,13 +2728,14 @@ impl App {
             self.shell.transport.playing = false;
             return Ok(());
         };
-        let rendered = match self.render_audio(range, RenderOptions::new(sample_rate, 30.0)) {
+        let mut rendered = match self.render_audio(range, RenderOptions::new(sample_rate, 30.0)) {
             Ok(rendered) => rendered,
             Err(error) => {
                 self.report_audio_error(&error);
                 return Ok(());
             }
         };
+        fade_pcm(&mut rendered);
         if rendered.is_silent() {
             self.shell.transport.playing = false;
             self.shell.set_status("没有可播放的音符");
@@ -2684,11 +2769,17 @@ impl App {
                 ));
                 return Ok(());
             }
-            match self.try_start_audio_worklet(&rendered, end) {
+            let streaming = end < project_range.end_tick;
+            match self.try_start_audio_worklet(&rendered, end, !streaming) {
                 Ok(true) => {
                     let notes = self.audio_note_count();
-                    let suffix = if end < project_range.end_tick {
-                        "（30 秒试听上限）"
+                    self.audio_end_tick = Some(project_range.end_tick);
+                    if streaming {
+                        self.audio_chunk_end_tick = Some(end);
+                        self.audio_chunk_project_end = Some(project_range.end_tick);
+                    }
+                    let suffix = if streaming {
+                        " · 30 秒分块流式"
                     } else {
                         ""
                     };
@@ -2753,6 +2844,8 @@ impl App {
         self.audio_worklet_realtime = false;
         self.audio_param_sab = None;
         self.audio_end_tick = None;
+        self.audio_chunk_end_tick = None;
+        self.audio_chunk_project_end = None;
     }
 
     fn restart_audio_if_playing(&mut self) {
@@ -3073,6 +3166,29 @@ fn project_to_tracks(project: &Project) -> Vec<TrackRow> {
             }
         })
         .collect()
+}
+
+/// Applies a short fade at both PCM chunk edges. Chunked SF2 rendering creates
+/// a fresh synth state at each range, so the fade masks the phase reset at the
+/// boundary while keeping the hand-off deterministic.
+fn fade_pcm(rendered: &mut AudioRender) {
+    let frames = rendered.frames();
+    let fade = (rendered.sample_rate as usize / 200).max(1).min(frames / 2);
+    if fade == 0 {
+        return;
+    }
+    for index in 0..fade {
+        let gain = index as f32 / fade as f32;
+        let frame = index * rendered.channels;
+        rendered.samples[frame] *= gain;
+        rendered.samples[frame + 1] *= gain;
+    }
+    for index in 0..fade {
+        let gain = 1.0 - index as f32 / fade as f32;
+        let frame = (frames - fade + index) * rendered.channels;
+        rendered.samples[frame] *= gain;
+        rendered.samples[frame + 1] *= gain;
+    }
 }
 
 fn css_color(color: Color) -> String {

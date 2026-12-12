@@ -16,6 +16,9 @@ class DawolPlayer extends AudioWorkletProcessor {
     this.engine = null;
     this.samples = null;
     this.frame = 0;
+    this.chunks = [];
+    this.pcmPosition = 0;
+    this.streamEnded = false;
     this.positionBlock = 0;
     this.playing = false;
     this.paramBuffer = null;
@@ -29,6 +32,8 @@ class DawolPlayer extends AudioWorkletProcessor {
       this.mode = "idle";
       this.engine = null;
       this.samples = null;
+      this.chunks = [];
+      this.streamEnded = false;
       return;
     }
     if (!message || typeof message !== "object") {
@@ -37,7 +42,22 @@ class DawolPlayer extends AudioWorkletProcessor {
     if (message.type === "play") {
       this.samples = message.samples;
       this.frame = Number(message.frame) || 0;
+      this.chunks = [{ samples: message.samples, frame: this.frame }];
+      this.pcmPosition = this.frame;
+      this.streamEnded = message.end === true;
+      this.positionBlock = 0;
       this.mode = "pcm";
+      this.playing = true;
+      return;
+    }
+    if (message.type === "append") {
+      if (this.mode !== "pcm") {
+        return;
+      }
+      this.chunks.push({ samples: message.samples, frame: 0 });
+      if (message.end === true) {
+        this.streamEnded = true;
+      }
       this.playing = true;
       return;
     }
@@ -124,17 +144,30 @@ class DawolPlayer extends AudioWorkletProcessor {
       }
       return true;
     }
-    if (this.mode === "pcm" && this.samples) {
-      const totalFrames = Math.floor(this.samples.length / 2);
-      for (let index = 0; index < left.length && this.frame < totalFrames; index += 1) {
-        left[index] = this.samples[this.frame * 2];
-        right[index] = this.samples[this.frame * 2 + 1];
-        this.frame += 1;
+    if (this.mode === "pcm") {
+      let out = 0;
+      while (out < left.length && this.chunks.length > 0) {
+        const chunk = this.chunks[0];
+        const totalFrames = Math.floor(chunk.samples.length / 2);
+        while (out < left.length && chunk.frame < totalFrames) {
+          left[out] = chunk.samples[chunk.frame * 2];
+          right[out] = chunk.samples[chunk.frame * 2 + 1];
+          chunk.frame += 1;
+          this.pcmPosition += 1;
+          out += 1;
+        }
+        if (chunk.frame >= totalFrames) {
+          this.chunks.shift();
+        }
       }
-      if (this.frame >= totalFrames) {
+      this.positionBlock += 1;
+      if (this.positionBlock % 375 === 0) {
+        this.port.postMessage({ type: "position", frame: this.pcmPosition });
+      }
+      if (this.chunks.length === 0 && this.streamEnded) {
         this.playing = false;
         this.mode = "idle";
-        this.port.postMessage({ type: "ended", frame: this.frame });
+        this.port.postMessage({ type: "ended", frame: this.pcmPosition });
       }
     }
     return true;
