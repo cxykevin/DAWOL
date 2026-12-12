@@ -23,6 +23,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo check -p daw-app --target wasm32-unknown-unknown
       - run: node tools/test-worklet-dsp.mjs
+      - run: node tools/test-webmcp.mjs
 
   go:
     runs-on: ubuntu-latest

@@ -20,9 +20,14 @@
     <noscript><div id="fallback">DAWOL 需要启用 JavaScript 与 WebAssembly。</div></noscript>
     <script type="module">
       import init, { start } from "../pkg/daw_app.js";
+      import { registerDawolWebMcp } from "./webmcp.js";
       try {
         await init();
         start("dawol-canvas");
+        const webmcp = registerDawolWebMcp();
+        if (webmcp.registered) console.info("DAWOL WebMCP: dawol.status registered");
+        else if (webmcp.reason !== "navigator.modelContext unavailable")
+          console.info("DAWOL WebMCP unavailable:", webmcp.reason);
       } catch (err) {
         document.getElementById("app").innerHTML =
           `<div id="fallback"><h1>DAWOL 无法启动</h1><p>${String(err)}</p>
