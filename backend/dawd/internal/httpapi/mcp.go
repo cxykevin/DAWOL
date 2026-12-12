@@ -19,6 +19,7 @@ import (
 const (
 	mcpMaxBody  = 1 << 20
 	mcpMaxFile  = 16 << 20
+	mcpMaxWrite = 1 << 20
 	mcpReadOnly = "project:ro"
 )
 
@@ -53,6 +54,12 @@ var mcpTools = []mcpTool{
 		Description: "Stat a WebDAV resource.",
 		Scope:       "dav:ro",
 		InputSchema: json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"}},"additionalProperties":false}`),
+	},
+	{
+		Name:        "dav.put",
+		Description: "Write a UTF-8 text resource. Requires confirm=true and the dav:rw scope.",
+		Scope:       "dav:rw",
+		InputSchema: json.RawMessage(`{"type":"object","required":["path","content","confirm"],"properties":{"path":{"type":"string"},"content":{"type":"string"},"confirm":{"type":"boolean"}},"additionalProperties":false}`),
 	},
 }
 
@@ -197,6 +204,41 @@ func (s *server) runMCPTool(name string, args map[string]any) (string, error) {
 			"modified": info.ModTime().UTC().Format(time.RFC3339),
 		})
 		return string(encoded), nil
+	case "dav.put":
+		rel, _ := args["path"].(string)
+		content, _ := args["content"].(string)
+		confirm, _ := args["confirm"].(bool)
+		if !confirm {
+			return "", errors.New("confirmation required: set confirm=true")
+		}
+		if strings.TrimSpace(rel) == "" || strings.HasSuffix(rel, "/") {
+			return "", errors.New("invalid path")
+		}
+		if len(content) > mcpMaxWrite {
+			return "", errors.New("content exceeds MCP write limit")
+		}
+		full, ok := safeJoin(s.cfg.Root, rel)
+		if !ok {
+			return "", errors.New("invalid path")
+		}
+		if info, err := os.Stat(full); err == nil && info.IsDir() {
+			return "", errors.New("resource is a directory")
+		}
+		parent := filepath.Dir(full)
+		if info, err := os.Stat(parent); err != nil || !info.IsDir() {
+			return "", errors.New("parent directory does not exist")
+		}
+		if err := writeMCPFile(full, []byte(content)); err != nil {
+			return "", err
+		}
+		if err := s.auditMCP("dav.put", rel, len(content)); err != nil {
+			return "", err
+		}
+		encoded, _ := json.Marshal(map[string]any{
+			"path":  strings.TrimPrefix(path.Clean("/"+rel), "/"),
+			"bytes": len(content),
+		})
+		return string(encoded), nil
 	default:
 		return "", errors.New("tool is not implemented")
 	}
@@ -250,6 +292,58 @@ func safeJoin(root, rel string) (string, bool) {
 		return "", false
 	}
 	return full, true
+}
+
+func writeMCPFile(name string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(name), ".dawol-put-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, name)
+}
+
+type mcpAuditEntry struct {
+	At    string `json:"at"`
+	Tool  string `json:"tool"`
+	Path  string `json:"path"`
+	Bytes int    `json:"bytes"`
+}
+
+// auditMCP persists a JSONL record outside the DAV project tree so write
+// operations can be reviewed after the process exits. Best-effort file perms
+// are 0644 because the audit is local operational data, not a secret.
+func (s *server) auditMCP(tool, rel string, bytes int) error {
+	dir := filepath.Join(s.cfg.Root, ".dawol", "audit")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(filepath.Join(dir, "mcp.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return json.NewEncoder(file).Encode(mcpAuditEntry{
+		At:    time.Now().UTC().Format(time.RFC3339Nano),
+		Tool:  tool,
+		Path:  strings.TrimPrefix(path.Clean("/"+rel), "/"),
+		Bytes: bytes,
+	})
 }
 
 func readLimited(name string, max int64) ([]byte, error) {

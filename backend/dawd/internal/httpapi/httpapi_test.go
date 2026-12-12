@@ -177,8 +177,8 @@ func TestMcpToolsListAndProjectRead(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(listed.Result.Tools) != 4 {
-		t.Fatalf("tools = %d, want 4", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 5 {
+		t.Fatalf("tools = %d, want 5", len(listed.Result.Tools))
 	}
 
 	readPayload := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project.read","arguments":{"docId":"demo"}}}`
@@ -247,6 +247,41 @@ func TestMcpToolsListAndProjectRead(t *testing.T) {
 	}
 	if len(stat.Result.Content) != 1 || !strings.Contains(stat.Result.Content[0].Text, `"size":3`) {
 		t.Fatalf("dav.stat content = %#v; body: %s", stat.Result.Content, rec.Body.String())
+	}
+}
+
+func TestMcpDavPutConfirmationAndAudit(t *testing.T) {
+	h, root := newHandlerRoot(t)
+	if err := os.MkdirAll(filepath.Join(root, "files"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"dav.put","arguments":{"path":"files/new.txt","content":"hello","confirm":true}}}`
+	rec := serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(payload), nil)
+	if !strings.Contains(rec.Body.String(), `"code":-32001`) {
+		t.Fatalf("missing scope response = %s", rec.Body.String())
+	}
+
+	noConfirm := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"dav.put","arguments":{"path":"files/new.txt","content":"hello","confirm":false}}}`
+	rec = serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(noConfirm), map[string]string{"X-DAWOL-Scopes": "dav:rw"})
+	if !strings.Contains(rec.Body.String(), "confirmation required") {
+		t.Fatalf("missing confirmation response = %s", rec.Body.String())
+	}
+
+	rec = serve(h, http.MethodPost, "/v1/mcp", strings.NewReader(payload), map[string]string{"X-DAWOL-Scopes": "dav:rw"})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "files/new.txt") {
+		t.Fatalf("dav.put response = %d %s", rec.Code, rec.Body.String())
+	}
+	written, err := os.ReadFile(filepath.Join(root, "files", "new.txt"))
+	if err != nil || string(written) != "hello" {
+		t.Fatalf("written file = %q, err=%v", written, err)
+	}
+	audit, err := os.ReadFile(filepath.Join(root, ".dawol", "audit", "mcp.jsonl"))
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if !strings.Contains(string(audit), `"tool":"dav.put"`) || !strings.Contains(string(audit), `"path":"files/new.txt"`) {
+		t.Fatalf("audit = %s", audit)
 	}
 }
 
