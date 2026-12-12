@@ -149,6 +149,10 @@ async fn opfs_read_asset(sha256: &str) -> Result<Option<Vec<u8>>, JsValue> {
 
 const SF2_RANGE_SEGMENT: usize = 1024 * 1024;
 const SF2_BROWSER_MAX: usize = 128 * 1024 * 1024;
+const WORKLET_PARAM_CAPACITY: i32 = 1024;
+const WORKLET_PARAM_GAIN: u32 = 0;
+const WORKLET_PARAM_PAN: u32 = 1;
+const WORKLET_PARAM_MASTER_GAIN: u32 = 3;
 
 async fn fetch_sf2_webdav(url: &str) -> Result<Vec<u8>, JsValue> {
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("window unavailable"))?;
@@ -1392,24 +1396,110 @@ impl App {
     }
 
     fn set_channel_gain(&mut self, channel: usize, gain_db: f32) {
-        let Some(view) = self.mixer.channels.get_mut(channel) else {
-            return;
+        let track_index = {
+            let Some(view) = self.mixer.channels.get_mut(channel) else {
+                return;
+            };
+            view.gain_db = gain_db;
+            let track_index = view.track_index;
+            if let Some(track) = self.project.tracks.get_mut(track_index) {
+                track.gain_db = gain_db;
+            }
+            track_index
         };
-        view.gain_db = gain_db;
-        let track_index = view.track_index;
-        if let Some(track) = self.project.tracks.get_mut(track_index) {
-            track.gain_db = gain_db;
+        if let Some(worklet_index) = self.worklet_track_index(track_index) {
+            let _ = self.send_worklet_param(WORKLET_PARAM_GAIN, worklet_index as u32, gain_db);
         }
     }
 
-    fn set_channel_pan(&mut self, channel: usize, pan: f32) {
-        let Some(view) = self.mixer.channels.get_mut(channel) else {
-            return;
+    /// Maps a project track index to the worklet engine's active MIDI track
+    /// order. Muted tracks and non-solo tracks are omitted by the realtime
+    /// engine, so using the project index directly would address the wrong
+    /// strip after a solo/mute change.
+    fn worklet_track_index(&self, track_index: usize) -> Option<usize> {
+        let any_solo = self
+            .project
+            .tracks
+            .iter()
+            .any(|track| track.track_type == daw_model::TrackType::Midi && track.solo);
+        let mut active = 0_usize;
+        for (index, track) in self.project.tracks.iter().enumerate() {
+            if track.track_type != daw_model::TrackType::Midi
+                || track.mute
+                || (any_solo && !track.solo)
+            {
+                continue;
+            }
+            if index == track_index {
+                return Some(active);
+            }
+            active += 1;
+        }
+        None
+    }
+
+    /// Pushes a mixer parameter into the AudioWorklet's lock-free SAB ring.
+    /// Without cross-origin isolation the worklet exposes no shared buffer;
+    /// the structured-cloned `param` message is the fallback.
+    fn send_worklet_param(&mut self, kind: u32, index: u32, value: f32) -> Result<bool, JsValue> {
+        if let Some(buffer) = self.audio_param_sab.as_ref() {
+            let header = js_sys::Int32Array::new_with_byte_offset_and_length(buffer, 0, 4);
+            let write = js_sys::Atomics::load(&header, 0)?;
+            let read = js_sys::Atomics::load(&header, 1)?;
+            if write.wrapping_sub(read) >= WORKLET_PARAM_CAPACITY {
+                return Ok(false);
+            }
+            let slot = (write as u32 % WORKLET_PARAM_CAPACITY as u32) * 4;
+            let words = js_sys::Int32Array::new_with_byte_offset(buffer, 16);
+            js_sys::Atomics::store(&words, slot, kind as i32)?;
+            js_sys::Atomics::store(&words, slot + 1, index as i32)?;
+            let floats = js_sys::Float32Array::new_with_byte_offset(buffer, 16);
+            floats.set_index(slot + 2, value);
+            js_sys::Atomics::store(&header, 0, write.wrapping_add(1))?;
+            return Ok(true);
+        }
+        let Some(node) = self.audio_worklet.as_ref() else {
+            return Ok(false);
         };
-        view.pan = pan;
-        let track_index = view.track_index;
-        if let Some(track) = self.project.tracks.get_mut(track_index) {
-            track.pan = pan;
+        let message = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("param"),
+        )?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("kind"),
+            &JsValue::from_f64(f64::from(kind)),
+        )?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("index"),
+            &JsValue::from_f64(f64::from(index)),
+        )?;
+        js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("value"),
+            &JsValue::from_f64(f64::from(value)),
+        )?;
+        node.port()?.post_message(&message)?;
+        Ok(true)
+    }
+
+    fn set_channel_pan(&mut self, channel: usize, pan: f32) {
+        let track_index = {
+            let Some(view) = self.mixer.channels.get_mut(channel) else {
+                return;
+            };
+            view.pan = pan;
+            let track_index = view.track_index;
+            if let Some(track) = self.project.tracks.get_mut(track_index) {
+                track.pan = pan;
+            }
+            track_index
+        };
+        if let Some(worklet_index) = self.worklet_track_index(track_index) {
+            let _ = self.send_worklet_param(WORKLET_PARAM_PAN, worklet_index as u32, pan);
         }
     }
 
@@ -1488,6 +1578,11 @@ impl App {
                 self.mixer_drag = Some(mixer::MixerDrag::MasterFader);
                 self.mixer.master_gain_db = mixer::y_to_gain(pos.y, layout.master.fader);
                 self.project.master.gain_db = self.mixer.master_gain_db;
+                let _ = self.send_worklet_param(
+                    WORKLET_PARAM_MASTER_GAIN,
+                    0,
+                    self.mixer.master_gain_db,
+                );
             }
             mixer::MixerHit::Pan(channel) => {
                 self.mixer_drag = Some(mixer::MixerDrag::Pan(channel));
@@ -1535,6 +1630,11 @@ impl App {
             mixer::MixerDrag::MasterFader => {
                 self.mixer.master_gain_db = mixer::y_to_gain(pos.y, layout.master.fader);
                 self.project.master.gain_db = self.mixer.master_gain_db;
+                let _ = self.send_worklet_param(
+                    WORKLET_PARAM_MASTER_GAIN,
+                    0,
+                    self.mixer.master_gain_db,
+                );
             }
             mixer::MixerDrag::Pan(channel) => {
                 if let Some(strip) = layout.strips.get(channel) {
