@@ -3,7 +3,8 @@
 WebDAV-first, browser-native digital audio workstation.
 
 - **Frontend**: Rust → WebAssembly, fully canvas-drawn UI (no DOM widget framework),
-  targeting the Browser Baseline (WebGL2 + AudioWorklet + WASM)
+  with a SynthV-style inspector / arrangement / piano-roll layout; see
+  [docs/SYNTHV_UI.md](docs/SYNTHV_UI.md)
 - **Storage**: WebDAV-first project storage with CRDT collaboration, local cache
   and offline editing
 - **Collaboration**: real-time multi-user editing over CRDT, with an optional
@@ -34,6 +35,7 @@ Detailed design:
 
 - [v2 requirements delta](docs/design/00-delta-v2.md)
 - [UI abstraction layer](docs/design/01-ui.md)
+- [SynthV-style layout and keymap](docs/SYNTHV_UI.md)
 - [WebDAV storage and project format](docs/design/02-storage.md)
 - [Audio engine and neural instruments](docs/design/03-audio.md)
 - [QuickJS runtime and WebMCP](docs/design/04-scripting-mcp.md)

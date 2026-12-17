@@ -253,11 +253,10 @@ fn paint_status_hint(roll: &PianoRoll, panel: Rect, list: &mut PaintList) {
         panel.x + KEY_WIDTH + 8.0,
         y,
         &format!(
-            "P 返回 · V 工具 {} · 双击编辑文本 · 滚轮上下 · Alt 复制 · G 吸附 {}",
-            roll.tool.label(),
+            "Alt+1 编辑 · Alt+2 创建 · Ctrl+拖动横向 · Shift+拖动纵向 · Ctrl+滚轮缩放 · Shift+滚轮平移 · G 吸附 {}",
             roll.snap_label()
         ),
-        10.0,
+        9.0,
         DIM,
     );
     let selected = roll.selection.len();

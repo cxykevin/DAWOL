@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod editor;
 mod mixer;
 mod pianoroll;
 mod storage;
@@ -42,8 +43,8 @@ use daw_model::{AssetKind, AssetRef, InstrumentRef, Note, Project, PPQ};
 use daw_pianoroll::{PianoRoll, Tool, Viewport as RollViewport};
 use daw_storage::ProjectRepo;
 use daw_ui::{
-    paint_shell, ClipRow, Color, KeyModifiers, PaintCmd, PaintList, Point, Rect, ShellEffect,
-    ShellHit, ShellLayout, ShellState, TrackRow,
+    ClipRow, Color, KeyModifiers, PaintCmd, PaintList, Point, Rect, ShellEffect, ShellHit,
+    ShellState, TrackRow,
 };
 
 use storage::BrowserStorage;
@@ -317,12 +318,17 @@ struct App {
     channel: Option<BroadcastChannel>,
     client_id: String,
     last_tick_ms: f64,
+    play_start_tick: u64,
     last_presence_ms: f64,
     live: HtmlElement,
     announced: String,
     piano_roll: PianoRoll,
     piano_open: bool,
+    piano_collapsed: bool,
     piano_clip: Option<(String, String)>,
+    editor_layout: editor::EditorLayout,
+    inspector: editor::InspectorTab,
+    last_note_selection: usize,
     mixer: mixer::MixerState,
     mixer_open: bool,
     mixer_drag: Option<mixer::MixerDrag>,
@@ -422,7 +428,8 @@ impl App {
 
         let width = window.inner_width()?.as_f64().unwrap_or(1280.0).max(360.0);
         let height = window.inner_height()?.as_f64().unwrap_or(720.0).max(200.0);
-        let shell = ShellState::new(ShellLayout::new(width as f32, height as f32));
+        let editor_layout = editor::EditorLayout::new(width as f32, height as f32, false);
+        let shell = ShellState::new(editor_layout.shell_layout());
 
         let live = document.create_element("div")?;
         let live: HtmlElement = live.dyn_into()?;
@@ -457,12 +464,17 @@ impl App {
             channel,
             client_id,
             last_tick_ms: now_ms(),
+            play_start_tick: 0,
             last_presence_ms: 0.0,
             live,
             announced: String::new(),
             piano_roll: PianoRoll::default(),
             piano_open: false,
+            piano_collapsed: false,
             piano_clip: None,
+            editor_layout,
+            inspector: editor::InspectorTab::Project,
+            last_note_selection: 0,
             mixer: initial_mixer,
             mixer_open: false,
             mixer_drag: None,
@@ -515,6 +527,15 @@ impl App {
                 app.set_project(Project::demo(), None, status);
             }
         }
+        app.piano_collapsed = false;
+        app.piano_roll.set_tool(Tool::Select);
+        if app.shell.selected_track.is_none() && !app.project.tracks.is_empty() {
+            app.shell.selected_track = Some(0);
+        }
+        if app.shell.selected_track.is_some() {
+            app.inspector = editor::InspectorTab::Track;
+        }
+        app.select_piano_clip();
         app.resize_canvas()?;
         app.update_a11y()?;
         let _ = app.canvas.clone().dyn_into::<HtmlElement>()?.focus();
@@ -623,13 +644,24 @@ impl App {
     }
 
     fn piano_panel(&self) -> Rect {
-        let layout = self.shell.layout;
-        Rect::new(
-            layout.track_headers.x,
-            layout.track_headers.y,
-            layout.viewport.w,
-            layout.timeline.h,
-        )
+        self.editor_layout.piano_body
+    }
+
+    fn relayout_editor(&mut self) {
+        let width = self
+            .window
+            .inner_width()
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(1280.0) as f32;
+        let height = self
+            .window
+            .inner_height()
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(720.0) as f32;
+        self.editor_layout = editor::EditorLayout::new(width, height, self.piano_collapsed);
+        self.shell.layout = self.editor_layout.shell_layout();
     }
 
     fn sync_piano_layout(&mut self) {
@@ -639,21 +671,17 @@ impl App {
             .set_viewport(RollViewport::with_origin(0.25, 0.0, f64::from(clip[0])));
     }
 
-    fn toggle_piano(&mut self) {
-        if self.piano_open {
-            self.piano_open = false;
-            self.piano_clip = None;
-            self.collab_clip = None;
-            self.shell.set_status("已关闭钢琴卷帘");
-            return;
-        }
+    /// Loads the first clip of the selected track into the piano roll. This is
+    /// intentionally separate from the collapse toggle: selecting another
+    /// track must replace the editor contents even while the panel is folded.
+    fn select_piano_clip(&mut self) -> bool {
         let Some((track_id, clip_id)) = self.selected_clip() else {
             self.shell.set_status("没有可编辑的 MIDI 片段");
-            return;
+            return false;
         };
         let Some(notes) = self.clip_notes(&track_id, &clip_id) else {
             self.shell.set_status("片段不存在");
-            return;
+            return false;
         };
         let key = format!("{track_id}/{clip_id}");
         if self.collab_clip.as_deref() != Some(key.as_str()) {
@@ -667,8 +695,30 @@ impl App {
         self.piano_open = true;
         self.sync_piano_layout();
         self.request_full_sync(&key);
-        self.shell
-            .set_status("钢琴卷帘：V 工具切换，滚轮上下滚动，P 返回");
+        true
+    }
+
+    fn toggle_piano(&mut self) {
+        if self.piano_open {
+            self.piano_collapsed = !self.piano_collapsed;
+            self.relayout_editor();
+            if !self.piano_collapsed {
+                self.sync_piano_layout();
+            }
+            self.shell.set_status(if self.piano_collapsed {
+                "钢琴卷帘已收起 · P 展开"
+            } else {
+                "钢琴卷帘已展开 · Alt+1/2 切换工具 · P 收起"
+            });
+            return;
+        }
+        if self.select_piano_clip() {
+            self.piano_collapsed = false;
+            self.relayout_editor();
+            self.sync_piano_layout();
+            self.shell
+                .set_status("钢琴卷帘已展开 · Alt+1/2 切换工具 · P 收起");
+        }
     }
 
     fn reload_piano(&mut self) {
@@ -754,8 +804,8 @@ impl App {
         self.canvas.set_attribute("role", "application")?;
         self.canvas.set_attribute("tabindex", "0")?;
         self.context.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0)?;
-        self.shell.layout = ShellLayout::new(width as f32, height as f32);
-        if self.piano_open {
+        self.relayout_editor();
+        if self.piano_open && !self.piano_collapsed {
             self.sync_piano_layout();
         }
         Ok(())
@@ -777,9 +827,71 @@ impl App {
     }
 
     fn render(&mut self) -> Result<(), JsValue> {
+        let selected = self.piano_roll.selected_notes();
+        let note = selected.first();
+        let note_count = if self.piano_open {
+            self.piano_roll.notes().len()
+        } else {
+            0
+        };
+        let piano_label = self
+            .piano_clip
+            .as_ref()
+            .and_then(|(track_id, clip_id)| {
+                self.project
+                    .tracks
+                    .iter()
+                    .find(|track| &track.id == track_id)
+                    .map(|track| format!("{} / {}", track.name, clip_id))
+            })
+            .unwrap_or_else(|| "未选择片段".to_string());
+        if selected.len() != self.last_note_selection {
+            self.last_note_selection = selected.len();
+            if !selected.is_empty() {
+                self.inspector = editor::InspectorTab::Note;
+            } else if self.shell.selected_track.is_some() {
+                self.inspector = editor::InspectorTab::Track;
+            }
+        }
+        let (presence_label, presence_color) = {
+            let collab = self.collab.borrow();
+            let connection = collab.connection();
+            let color = match connection {
+                ConnectionState::Online => Color::rgb(0x81, 0xb2, 0x9a),
+                ConnectionState::Reconnecting => Color::rgb(0xf2, 0xcc, 0x8f),
+                ConnectionState::ReadOnly => Color::rgb(0x5b, 0x8d, 0xef),
+                ConnectionState::Offline => Color::rgb(0xe0, 0x7a, 0x5f),
+            };
+            (
+                format!(
+                    "{} · {} 人",
+                    collab.status_text(),
+                    collab.remote_peer_count(now_ms() as u64)
+                ),
+                color,
+            )
+        };
+        let view = editor::EditorView {
+            shell: &self.shell,
+            project: &self.project,
+            note,
+            note_count,
+            selected_count: selected.len(),
+            piano_label: &piano_label,
+            has_piano: self.piano_open && self.piano_clip.is_some(),
+            piano_collapsed: self.piano_collapsed,
+            tool: self.piano_roll.tool,
+            inspector: self.inspector,
+            presence_label: &presence_label,
+            presence_color,
+        };
         let mut list = PaintList::new();
-        paint_shell(&self.shell, &mut list, PPQ);
-        if self.piano_open && self.shell.dialog.is_none() {
+        editor::paint(&self.editor_layout, &view, &mut list);
+        if self.piano_open
+            && !self.piano_collapsed
+            && !self.piano_panel().is_empty()
+            && self.shell.dialog.is_none()
+        {
             let remote = self.remote_selections();
             pianoroll::paint_piano_roll(&self.piano_roll, self.piano_panel(), &mut list, &remote);
         }
@@ -856,58 +968,10 @@ impl App {
     }
 
     fn paint_presence(&self, list: &mut PaintList) {
-        if self.shell.dialog.is_some() {
+        if self.shell.dialog.is_some() || self.piano_open || self.mixer_open {
             return;
         }
         let now = now_ms() as u64;
-        let view = self.collab.borrow();
-        let layout = self.shell.layout;
-        let x = layout
-            .transport_button(daw_ui::TransportButton::Help)
-            .max_x()
-            + 18.0;
-        let y = layout.transport.y + layout.transport.h * 0.5;
-        let connection = view.connection();
-        let dot = match connection {
-            ConnectionState::Online => Color::rgb(0x81, 0xb2, 0x9a),
-            ConnectionState::Reconnecting => Color::rgb(0xf2, 0xcc, 0x8f),
-            ConnectionState::ReadOnly => Color::rgb(0x5b, 0x8d, 0xef),
-            ConnectionState::Offline => Color::rgb(0xe0, 0x7a, 0x5f),
-        };
-        list.push(PaintCmd::rect(Rect::new(x, y - 4.0, 8.0, 8.0), dot));
-        list.push(PaintCmd::text(
-            Point::new(x + 14.0, y),
-            format!(
-                "{} · {} 人",
-                view.status_text(),
-                view.remote_peer_count(now)
-            ),
-            11.0,
-            Color::rgb(0x9a, 0x9a, 0x9a),
-        ));
-
-        let mut avatar_x = x + 150.0;
-        for peer in view.remote_peers(now).into_iter().take(6) {
-            let [r, g, b, _] = peer.color.to_rgba8();
-            let color = Color::rgba(r, g, b, 235);
-            list.push(PaintCmd::rect(
-                Rect::new(avatar_x, y - 10.0, 20.0, 20.0),
-                color,
-            ));
-            let initial = peer.name.chars().next().unwrap_or('?').to_string();
-            list.push(PaintCmd::text(
-                Point::new(avatar_x + 6.0, y),
-                initial,
-                11.0,
-                Color::BLACK,
-            ));
-            avatar_x += 24.0;
-        }
-        if self.piano_open || self.mixer_open {
-            return;
-        }
-        drop(view);
-
         let view = self.collab.borrow();
         for peer in view.remote_peers(now) {
             let x = self
@@ -1017,6 +1081,61 @@ impl App {
             }
             return;
         }
+        if !modifiers.command() && modifiers.alt && matches!(key, "1" | "2") {
+            let tool = if key == "1" { Tool::Select } else { Tool::Draw };
+            self.piano_roll.set_tool(tool);
+            if !self.piano_open {
+                self.piano_open = self.select_piano_clip();
+            }
+            self.shell
+                .set_status(format!("音符{}模式（Alt+{}）", tool.label(), key));
+            self.render_now();
+            return;
+        }
+        if !modifiers.command() && !modifiers.alt && key.eq_ignore_ascii_case("p") {
+            self.toggle_piano();
+            self.render_now();
+            return;
+        }
+        if key == " " && !modifiers.command() && !self.shell.transport.playing {
+            self.play_start_tick = self.shell.transport.position_ticks;
+        }
+        if key == " " && modifiers.command() {
+            self.shell.transport.playing = false;
+            self.shell.transport.seek(self.play_start_tick);
+            self.stop_audio();
+            self.shell.set_status("已停止 · 回到开始播放位置");
+            self.render_now();
+            return;
+        }
+        if key == "End" && modifiers.command() {
+            if let Ok(range) = self.project_range() {
+                self.shell.transport.seek(range.end_tick);
+                self.shell.set_status("跳到工程末尾");
+                if self.audio_active() {
+                    self.stop_audio();
+                }
+            }
+            self.render_now();
+            return;
+        }
+        if !modifiers.command()
+            && !modifiers.shift
+            && (key == "ArrowLeft" || key == "ArrowRight")
+            && self.piano_roll.selected_notes().is_empty()
+        {
+            let delta = if key == "ArrowRight" {
+                3_840_i64
+            } else {
+                -3_840
+            };
+            self.shell.transport.seek_by(delta);
+            if self.audio_active() {
+                self.restart_audio_if_playing();
+            }
+            self.render_now();
+            return;
+        }
         if modifiers.command() && modifiers.shift && key.eq_ignore_ascii_case("p") {
             self.cycle_sf2_preset();
             return;
@@ -1091,23 +1210,59 @@ impl App {
 
     /// Returns true when the key was consumed by the piano roll.
     fn handle_piano_key(&mut self, key: &str, modifiers: KeyModifiers) -> bool {
-        if !modifiers.command() && key.eq_ignore_ascii_case("p") {
-            self.toggle_piano();
-            self.render_now();
-            return true;
-        }
-        if !self.piano_open || self.shell.dialog.is_some() {
+        if !self.piano_open || self.piano_collapsed || self.shell.dialog.is_some() {
             return false;
         }
         if key == "Escape" {
             let cancelled = self.piano_roll.cancel_select();
             self.piano_roll.cancel_drag();
-            if cancelled {
-                self.shell.set_status("已取消框选");
+            let had_selection = !self.piano_roll.selected_notes().is_empty();
+            self.piano_roll.clear_selection();
+            self.shell.set_status(if cancelled {
+                "已取消框选"
+            } else if had_selection {
+                "已取消选择"
+            } else {
+                "没有选中音符"
+            });
+            self.render_now();
+            return true;
+        }
+        if key == "Tab" {
+            let direction = if modifiers.shift { -1 } else { 1 };
+            if self.piano_roll.select_relative(direction) {
+                self.set_piano_selection_status();
                 self.render_now();
-                return true;
             }
-            self.toggle_piano();
+            return true;
+        }
+        if modifiers.command() && matches!(key, "ArrowUp" | "ArrowDown") {
+            let octave = if key == "ArrowUp" { 12 } else { -12 };
+            if self.piano_roll.move_selected(0, octave) {
+                self.after_piano_edit(if octave > 0 {
+                    "升高八度"
+                } else {
+                    "降低八度"
+                });
+            }
+            self.render_now();
+            return true;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("g") {
+            let count = self.piano_roll.quantize_selected();
+            if count > 0 {
+                self.after_piano_edit("对齐网格");
+            } else {
+                self.shell.set_status("没有可对齐的音符");
+                self.render_now();
+            }
+            return true;
+        }
+        if modifiers.alt && !modifiers.command() && key.eq_ignore_ascii_case("t") {
+            let semitone = if modifiers.shift { -1 } else { 1 };
+            if self.piano_roll.move_selected(0, semitone) {
+                self.after_piano_edit("移调");
+            }
             self.render_now();
             return true;
         }
@@ -1115,6 +1270,17 @@ impl App {
             let count = self.piano_roll.copy_selected();
             self.shell.set_status(format!("已复制 {count} 音符"));
             self.render_now();
+            return true;
+        }
+        if modifiers.command() && key.eq_ignore_ascii_case("x") {
+            let count = self.piano_roll.copy_selected();
+            let deleted = self.piano_roll.delete_selected();
+            if deleted > 0 {
+                self.after_piano_edit("剪切");
+            } else {
+                self.shell.set_status(format!("已复制 {count} 音符"));
+                self.render_now();
+            }
             return true;
         }
         if modifiers.command() && key.eq_ignore_ascii_case("v") {
@@ -1126,13 +1292,6 @@ impl App {
                 self.shell.set_status("没有可粘贴的音符");
                 self.render_now();
             }
-            return true;
-        }
-        if !modifiers.command() && key.eq_ignore_ascii_case("v") {
-            let tool = self.piano_roll.tool.cycle();
-            self.piano_roll.set_tool(tool);
-            self.shell.set_status(format!("工具：{}", tool.label()));
-            self.render_now();
             return true;
         }
         if modifiers.command() && key.eq_ignore_ascii_case("a") {
@@ -1195,7 +1354,9 @@ impl App {
             self.render_now();
             return true;
         }
-        if matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown") {
+        if !modifiers.command()
+            && matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown")
+        {
             let (dt, dp) = match key {
                 "ArrowLeft" => (-120, 0),
                 "ArrowRight" => (120, 0),
@@ -1398,6 +1559,125 @@ impl App {
             self.shell.layout.viewport.w,
             (status_y - top).max(0.0),
         )
+    }
+
+    fn handle_property_hit(&mut self, hit: editor::PropertyHit) {
+        let track_index = self.shell.selected_track;
+        let mut audio_dirty = false;
+        match hit {
+            editor::PropertyHit::BpmDown | editor::PropertyHit::BpmUp => {
+                let delta = if hit == editor::PropertyHit::BpmUp {
+                    1.0
+                } else {
+                    -1.0
+                };
+                if let Some(segment) = self.project.tempo.segments.first_mut() {
+                    segment.bpm = (segment.bpm + delta).clamp(20.0, 300.0);
+                    self.shell.transport.bpm = segment.bpm as f32;
+                    self.shell.set_status(format!("BPM {:.1}", segment.bpm));
+                }
+                audio_dirty = true;
+            }
+            editor::PropertyHit::GainDown | editor::PropertyHit::GainUp => {
+                let Some(track_index) = track_index else {
+                    return;
+                };
+                let delta = if hit == editor::PropertyHit::GainUp {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let gain = if let Some(track) = self.project.tracks.get_mut(track_index) {
+                    track.gain_db = (track.gain_db + delta).clamp(-60.0, 6.0);
+                    track.gain_db
+                } else {
+                    return;
+                };
+                self.mixer = mixer::MixerState::from_project(&self.project);
+                if let Some(index) = self.worklet_track_index(track_index) {
+                    let _ = self.send_worklet_param(WORKLET_PARAM_GAIN, index as u32, gain);
+                }
+                self.shell.set_status(format!("轨道音量 {gain:+.1} dB"));
+                audio_dirty = true;
+            }
+            editor::PropertyHit::PanLeft | editor::PropertyHit::PanRight => {
+                let Some(track_index) = track_index else {
+                    return;
+                };
+                let delta = if hit == editor::PropertyHit::PanRight {
+                    0.05
+                } else {
+                    -0.05
+                };
+                let pan = if let Some(track) = self.project.tracks.get_mut(track_index) {
+                    track.pan = (track.pan + delta).clamp(-1.0, 1.0);
+                    track.pan
+                } else {
+                    return;
+                };
+                self.mixer = mixer::MixerState::from_project(&self.project);
+                if let Some(index) = self.worklet_track_index(track_index) {
+                    let _ = self.send_worklet_param(WORKLET_PARAM_PAN, index as u32, pan);
+                }
+                self.shell.set_status(format!("声像 {pan:+.2}"));
+                audio_dirty = true;
+            }
+            editor::PropertyHit::ToggleMute => {
+                let Some(track_index) = track_index else {
+                    return;
+                };
+                if let Some(track) = self.project.tracks.get_mut(track_index) {
+                    track.mute = !track.mute;
+                }
+                self.shell.set_tracks(project_to_tracks(&self.project));
+                self.mixer = mixer::MixerState::from_project(&self.project);
+                audio_dirty = true;
+            }
+            editor::PropertyHit::ToggleSolo => {
+                let Some(track_index) = track_index else {
+                    return;
+                };
+                if let Some(track) = self.project.tracks.get_mut(track_index) {
+                    track.solo = !track.solo;
+                }
+                self.shell.set_tracks(project_to_tracks(&self.project));
+                self.mixer = mixer::MixerState::from_project(&self.project);
+                audio_dirty = true;
+            }
+            editor::PropertyHit::PitchDown | editor::PropertyHit::PitchUp => {
+                let delta = if hit == editor::PropertyHit::PitchUp {
+                    1
+                } else {
+                    -1
+                };
+                if self.piano_roll.move_selected(0, delta) {
+                    self.after_piano_edit("改音高");
+                    audio_dirty = true;
+                }
+            }
+            editor::PropertyHit::VelocityDown | editor::PropertyHit::VelocityUp => {
+                let current = self
+                    .piano_roll
+                    .selected_notes()
+                    .first()
+                    .map_or(100, |note| note.velocity);
+                let next = if hit == editor::PropertyHit::VelocityUp {
+                    current.saturating_add(5).min(127)
+                } else {
+                    current.saturating_sub(5).max(1)
+                };
+                if self.piano_roll.set_velocity_selected(next) {
+                    self.after_piano_edit("改力度");
+                    audio_dirty = true;
+                }
+            }
+        }
+        if audio_dirty {
+            self.restart_mixer_audio();
+        } else {
+            self.sync_audio();
+        }
+        self.render_now();
     }
 
     fn set_channel_gain(&mut self, channel: usize, gain_db: f32) {
@@ -1657,11 +1937,41 @@ impl App {
         }
     }
 
-    fn on_pointer_down(&mut self, pos: Point, alt: bool, shift: bool) {
+    fn on_pointer_down(&mut self, pos: Point, alt: bool, ctrl: bool, shift: bool) {
         if self.text_editor.is_some() {
             self.close_text_editor();
             self.render_now();
             return;
+        }
+        if self.shell.dialog.is_none() {
+            if let Some(control) = editor::hit_control(&self.editor_layout, pos) {
+                match control {
+                    editor::EditorControl::Collapse => self.toggle_piano(),
+                    editor::EditorControl::Tool(tool) => {
+                        self.piano_roll.set_tool(tool);
+                        self.shell.set_status(format!("音符{}模式", tool.label()));
+                    }
+                }
+                self.render_now();
+                return;
+            }
+            if let Some(tab) = editor::hit_tab(&self.editor_layout, pos) {
+                self.inspector = tab;
+                self.shell.set_status(format!("属性：{}", tab.label()));
+                self.render_now();
+                return;
+            }
+            let has_note = !self.piano_roll.selected_notes().is_empty();
+            if let Some(hit) = editor::hit_property(
+                &self.editor_layout,
+                self.inspector,
+                self.shell.selected_track,
+                has_note,
+                pos,
+            ) {
+                self.handle_property_hit(hit);
+                return;
+            }
         }
         if self.mixer_open && self.shell.dialog.is_none() {
             let panel = self.mixer_rect();
@@ -1670,19 +1980,34 @@ impl App {
                 return;
             }
         }
-        if self.piano_open && self.shell.dialog.is_none() && self.piano_panel().contains(pos) {
+        if self.piano_open
+            && !self.piano_collapsed
+            && self.shell.dialog.is_none()
+            && self.piano_panel().contains(pos)
+        {
             let panel = self.piano_panel();
             let clip = pianoroll::note_clip(panel);
             if pos.x >= clip[0] && pos.x < clip[2] && pos.y >= clip[1] && pos.y < clip[3] {
                 let y = f64::from(pos.y - clip[1]);
                 if self.piano_roll.tool == Tool::Select {
-                    if !shift
-                        && self.piano_roll.hit(pos.x, y).is_some()
-                        && self.piano_roll.begin_drag(pos.x, y, alt, alt).is_some()
-                    {
-                        self.shell.set_status("拖动编辑中");
-                        self.render_now();
-                        return;
+                    if let Some(hit) = self.piano_roll.hit(pos.x, y) {
+                        if ctrl {
+                            self.piano_roll.toggle_select(&hit.note_id);
+                            self.set_piano_selection_status();
+                            self.render_now();
+                            return;
+                        }
+                        if shift {
+                            self.piano_roll.select_range_to(&hit.note_id);
+                            self.set_piano_selection_status();
+                            self.render_now();
+                            return;
+                        }
+                        if self.piano_roll.begin_drag(pos.x, y, alt, alt).is_some() {
+                            self.shell.set_status("拖动编辑中");
+                            self.render_now();
+                            return;
+                        }
                     }
                     let marquee = self.piano_roll.begin_select(pos.x, y, shift);
                     self.set_piano_selection_status();
@@ -1701,8 +2026,13 @@ impl App {
         }
         let timeline = self.shell.hit(pos) == Some(ShellHit::Timeline);
         let before = self.shell.transport.position_ticks;
+        let before_track = self.shell.selected_track;
         let effect = self.shell.pointer_down(pos);
         self.handle_effect(effect);
+        if self.shell.selected_track != before_track && self.piano_open {
+            self.select_piano_clip();
+            self.inspector = editor::InspectorTab::Track;
+        }
         if timeline && self.audio_active() && self.shell.transport.position_ticks != before {
             self.restart_audio_if_playing();
         } else {
@@ -1711,7 +2041,7 @@ impl App {
         self.render_now();
     }
 
-    fn on_pointer_move(&mut self, pos: Point, alt: bool) {
+    fn on_pointer_move(&mut self, pos: Point, alt: bool, ctrl: bool, shift: bool) {
         if self.mixer_drag.is_some() {
             self.handle_mixer_move(pos);
             return;
@@ -1730,7 +2060,10 @@ impl App {
             }
             if self.piano_roll.draft_kind().is_some() {
                 let y = f64::from(pos.y - clip[1]);
-                self.piano_roll.update_drag(pos.x, y, alt, PPQ);
+                let horizontal = ctrl && !alt;
+                let vertical = shift && !alt;
+                self.piano_roll
+                    .update_drag_with(pos.x, y, horizontal, vertical, alt, PPQ);
                 self.render_now();
                 return;
             }
@@ -2621,16 +2954,53 @@ impl App {
         if pos.x < clip[0] || pos.x >= clip[2] || pos.y < clip[1] || pos.y >= clip[3] {
             return;
         }
-        let Some(hit) = self.piano_roll.hit(pos.x, f64::from(pos.y - clip[1])) else {
+        let y = f64::from(pos.y - clip[1]);
+        if let Some(hit) = self.piano_roll.hit(pos.x, y) {
+            if let Err(error) = self.begin_text_edit(&hit.note_id, pos.x, pos.y) {
+                web_sys::console::error_1(&error);
+            }
             return;
-        };
-        if let Err(error) = self.begin_text_edit(&hit.note_id, pos.x, pos.y) {
-            web_sys::console::error_1(&error);
+        }
+        // In note-edit mode, double-clicking empty space creates a note with
+        // the current grid duration; dragging afterwards can resize it.
+        if self.piano_roll.tool == Tool::Select
+            && self.piano_roll.begin_drag(pos.x, y, false, false).is_some()
+            && self.piano_roll.commit_drag() > 0
+        {
+            self.after_piano_edit("创建");
         }
     }
 
-    fn on_wheel(&mut self, delta_y: f64) {
-        if !self.piano_open || self.shell.dialog.is_some() {
+    fn on_wheel(&mut self, pos: Point, delta_x: f64, delta_y: f64, ctrl: bool, shift: bool) {
+        if !self.piano_open || self.piano_collapsed || self.shell.dialog.is_some() {
+            return;
+        }
+        if !self.piano_panel().contains(pos) {
+            return;
+        }
+        if ctrl {
+            let current = self.piano_roll.viewport.px_per_tick;
+            let factor = if delta_y < 0.0 { 1.15 } else { 1.0 / 1.15 };
+            self.piano_roll
+                .viewport
+                .zoom_around(f64::from(pos.x), current * factor);
+            self.shell.set_status(format!(
+                "钢琴卷帘缩放 {:.2} px/tick",
+                self.piano_roll.viewport.px_per_tick
+            ));
+            self.render_now();
+            return;
+        }
+        if shift || delta_x.abs() > 0.5 {
+            let scroll = if delta_x.abs() > 0.5 {
+                delta_x
+            } else {
+                delta_y
+            };
+            let ticks = scroll / self.piano_roll.viewport.px_per_tick.max(0.000_1);
+            self.piano_roll.viewport.tick_origin =
+                (self.piano_roll.viewport.tick_origin - ticks).max(0.0);
+            self.render_now();
             return;
         }
         self.wheel_accum -= delta_y;
@@ -2904,8 +3274,9 @@ impl App {
             event.prevent_default();
             let pos = pointer_pos(&event, &down_app.borrow().canvas);
             let alt = event.alt_key();
+            let ctrl = event.ctrl_key() || event.meta_key();
             let shift = event.shift_key();
-            down_app.borrow_mut().on_pointer_down(pos, alt, shift);
+            down_app.borrow_mut().on_pointer_down(pos, alt, ctrl, shift);
         });
         app.borrow()
             .canvas
@@ -2916,7 +3287,9 @@ impl App {
         let move_cb = Closure::<dyn FnMut(PointerEvent)>::new(move |event: PointerEvent| {
             let pos = pointer_pos(&event, &move_app.borrow().canvas);
             let alt = event.alt_key();
-            move_app.borrow_mut().on_pointer_move(pos, alt);
+            let ctrl = event.ctrl_key() || event.meta_key();
+            let shift = event.shift_key();
+            move_app.borrow_mut().on_pointer_move(pos, alt, ctrl, shift);
         });
         app.borrow()
             .canvas
@@ -2934,10 +3307,15 @@ impl App {
 
         let wheel_app = app.clone();
         let wheel_cb = Closure::<dyn FnMut(WheelEvent)>::new(move |event: WheelEvent| {
+            let pos = wheel_pos(&event, &wheel_app.borrow().canvas);
             if wheel_app.borrow().piano_open {
                 event.prevent_default();
             }
-            wheel_app.borrow_mut().on_wheel(event.delta_y());
+            let ctrl = event.ctrl_key() || event.meta_key();
+            let shift = event.shift_key();
+            wheel_app
+                .borrow_mut()
+                .on_wheel(pos, event.delta_x(), event.delta_y(), ctrl, shift);
         });
         app.borrow()
             .canvas
@@ -3080,10 +3458,21 @@ fn is_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
             || key.eq_ignore_ascii_case("i")
             || key.eq_ignore_ascii_case("p")
             || key.eq_ignore_ascii_case("z")
+            || key.eq_ignore_ascii_case("g")
+            || key.eq_ignore_ascii_case("x")
             || key.eq_ignore_ascii_case("v")))
+        || (modifiers.alt && !modifiers.command() && matches!(key, "1" | "2" | "t" | "T"))
 }
 
 fn pointer_pos(event: &PointerEvent, canvas: &HtmlCanvasElement) -> Point {
+    let rect = canvas.get_bounding_client_rect();
+    Point::new(
+        (event.client_x() as f64 - rect.left()) as f32,
+        (event.client_y() as f64 - rect.top()) as f32,
+    )
+}
+
+fn wheel_pos(event: &WheelEvent, canvas: &HtmlCanvasElement) -> Point {
     let rect = canvas.get_bounding_client_rect();
     Point::new(
         (event.client_x() as f64 - rect.left()) as f32,

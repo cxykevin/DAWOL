@@ -113,7 +113,7 @@ impl ShellLayout {
         let x = BUTTON_START + button.index() as f32 * (BUTTON_WIDTH + BUTTON_GAP);
         Rect::new(
             x,
-            self.transport.y + (TRANSPORT_HEIGHT - BUTTON_HEIGHT) * 0.5,
+            self.transport.y + (self.transport.h - BUTTON_HEIGHT) * 0.5,
             BUTTON_WIDTH,
             BUTTON_HEIGHT,
         )
@@ -384,15 +384,21 @@ pub enum ShellHit {
 /// Shortcut table shown by the help dialog and reused by the app's a11y text.
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "播放 / 暂停"),
-    ("Home", "停止并回到开头"),
-    ("Ctrl/Cmd+S", "保存"),
-    ("Ctrl/Cmd+O", "打开"),
-    ("Tab / Shift+Tab", "移动焦点"),
-    ("Enter", "激活焦点"),
-    ("← / →", "前后一拍"),
-    ("M", "混音台"),
-    ("? / F1", "快捷键帮助"),
-    ("Esc", "关闭对话框"),
+    ("Ctrl+Space", "停止并回到起点"),
+    ("← / →", "前后一小节"),
+    ("Ctrl+End", "跳到结尾"),
+    ("Alt+1 / Alt+2", "编辑 / 创建模式"),
+    ("Tab / Shift+Tab", "下一个 / 上一个音符"),
+    ("Ctrl+click", "加选 / 减选音符"),
+    ("Shift+click", "范围选择"),
+    ("Ctrl+↑ / Ctrl+↓", "升高 / 降低八度"),
+    ("Ctrl+G", "对齐网格"),
+    ("Alt+T", "移调 ±1 半音"),
+    ("Ctrl+C / Ctrl+V", "复制 / 粘贴"),
+    ("Delete", "删除所选音符"),
+    ("Ctrl+Z / Ctrl+Shift+Z", "撤销 / 重做"),
+    ("Shift+滚轮", "水平滚动"),
+    ("Ctrl+滚轮", "缩放"),
 ];
 
 /// The editor shell state shared by painting and input.

@@ -727,6 +727,21 @@ impl PianoRoll {
 
     /// Updates only the draft overlay; the model is untouched until commit.
     pub fn update_drag(&mut self, x: f32, y: f64, alt: bool, ppq: u32) -> bool {
+        self.update_drag_with(x, y, false, false, alt, ppq)
+    }
+
+    /// Updates a drag with SynthV-style axis locks. `horizontal` keeps the
+    /// pitch fixed, `vertical` keeps the start tick fixed, and `no_snap`
+    /// disables grid snapping.
+    pub fn update_drag_with(
+        &mut self,
+        x: f32,
+        y: f64,
+        horizontal: bool,
+        vertical: bool,
+        no_snap: bool,
+        ppq: u32,
+    ) -> bool {
         let Some(mut draft) = self.draft.take() else {
             return false;
         };
@@ -744,15 +759,25 @@ impl PianoRoll {
         match draft.kind {
             DragKind::Move => {
                 let anchor = draft.base.first().map_or(0, |note| note.tick);
-                let raw = if tick >= draft.origin_tick {
+                let raw = if vertical || tick == draft.origin_tick {
+                    anchor
+                } else if tick > draft.origin_tick {
                     anchor.saturating_add(tick - draft.origin_tick)
                 } else {
                     anchor.saturating_sub(draft.origin_tick - tick)
                 };
-                let target = self.snap.snap(raw, ppq, self.viewport.px_per_tick, alt);
+                let target = if vertical {
+                    anchor
+                } else {
+                    self.snap.snap(raw, ppq, self.viewport.px_per_tick, no_snap)
+                };
                 let delta_tick = i64::try_from(target).unwrap_or(i64::MAX)
                     - i64::try_from(anchor).unwrap_or(i64::MAX);
-                let delta_pitch = i32::from(pitch) - i32::from(draft.origin_pitch);
+                let delta_pitch = if horizontal {
+                    0
+                } else {
+                    i32::from(pitch) - i32::from(draft.origin_pitch)
+                };
                 draft.preview = draft
                     .base
                     .iter()
@@ -872,6 +897,75 @@ impl PianoRoll {
             })
             .collect();
         self.commit_changes(changes, true)
+    }
+
+    /// Selects the next/previous note in timeline order, wrapping at the ends.
+    pub fn select_relative(&mut self, direction: i32) -> bool {
+        if self.notes.is_empty() {
+            return false;
+        }
+        let current = self
+            .notes
+            .iter()
+            .position(|note| self.selection.contains(&note.id))
+            .map_or(0, |index| index as i64);
+        let len = self.notes.len() as i64;
+        let next = (current + i64::from(direction)).clamp(0, len - 1) as usize;
+        self.select_only(self.notes[next].id.clone());
+        true
+    }
+
+    /// Selects every note whose start lies between the current anchor and
+    /// `id`, matching SynthV's Shift-click range selection.
+    pub fn select_range_to(&mut self, id: &str) -> bool {
+        let Some(target) = self.note(id).cloned() else {
+            return false;
+        };
+        let anchor = self
+            .selected_notes()
+            .first()
+            .map_or(target.tick, |note| note.tick);
+        let (lo, hi) = if anchor <= target.tick {
+            (anchor, target.tick)
+        } else {
+            (target.tick, anchor)
+        };
+        let ids: BTreeSet<String> = self
+            .notes
+            .iter()
+            .filter(|note| note.tick >= lo && note.tick <= hi)
+            .map(|note| note.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        self.selection = ids;
+        true
+    }
+
+    /// Snaps selected note starts and ends to the current grid.
+    pub fn quantize_selected(&mut self) -> usize {
+        let grid = self.snap.grid.ticks(PPQ).max(1);
+        let changes: Vec<Change> = self
+            .selected_notes()
+            .into_iter()
+            .map(|before| {
+                let mut after = before.clone();
+                let start = self.snap.snap_force(before.tick, PPQ);
+                let end = self
+                    .snap
+                    .snap_force(before.tick.saturating_add(before.dur), PPQ);
+                after.tick = start;
+                after.dur = end.saturating_sub(start).max(grid);
+                Change::update(before, after)
+            })
+            .collect();
+        let count = changes.len();
+        if self.commit_changes(changes, true) {
+            count
+        } else {
+            0
+        }
     }
 
     pub fn move_selected(&mut self, delta_tick: i64, delta_pitch: i32) -> bool {
@@ -1115,6 +1209,54 @@ mod tests {
         assert_eq!(roll.note("a").unwrap(), &note("a", 60, 0));
         assert!(roll.redo());
         assert_eq!(roll.note("a").unwrap().tick, 480);
+    }
+
+    #[test]
+    fn quantize_aligns_starts_and_ends_to_grid() {
+        let mut roll = PianoRoll::new(vec![Note::new("a", 60, 260, 100, 100), note("b", 62, 480)]);
+        roll.select_only("a");
+        assert_eq!(roll.quantize_selected(), 1);
+        let a = roll.note("a").unwrap();
+        assert_eq!(a.tick, 240);
+        assert_eq!(a.dur, 240);
+        assert!(roll.undo());
+        assert_eq!(roll.note("a").unwrap().tick, 260);
+    }
+
+    #[test]
+    fn tab_and_shift_click_selection_follow_timeline_order() {
+        let mut roll = PianoRoll::new(vec![
+            note("a", 60, 0),
+            note("b", 62, 480),
+            note("c", 64, 960),
+        ]);
+        roll.select_only("a");
+        assert!(roll.select_relative(1));
+        assert_eq!(roll.selected_notes()[0].id, "b");
+        assert!(roll.select_relative(-1));
+        assert_eq!(roll.selected_notes()[0].id, "a");
+        assert!(roll.select_range_to("c"));
+        assert_eq!(roll.selection.len(), 3);
+    }
+
+    #[test]
+    fn axis_locked_drags_keep_pitch_or_tick() {
+        let mut roll = PianoRoll::new(vec![note("a", 60, 0)]);
+        roll.set_viewport(Viewport::with_origin(1.0, 0.0, 100.0));
+        roll.set_pitch_top(64);
+        let y = f64::from(roll.pitch_y(60)) + 2.0;
+        assert!(roll.begin_drag(100.0, y, false, false).is_some());
+        assert!(roll.update_drag_with(340.0, y + 28.0, true, false, false, 960));
+        let horizontal = &roll.draft_notes()[0];
+        assert_eq!(horizontal.pitch, 60);
+        assert_ne!(horizontal.tick, 0);
+        roll.cancel_drag();
+
+        assert!(roll.begin_drag(100.0, y, false, false).is_some());
+        assert!(roll.update_drag_with(340.0, y + 28.0, false, true, false, 960));
+        let vertical = &roll.draft_notes()[0];
+        assert_eq!(vertical.tick, 0);
+        assert_eq!(vertical.pitch, 58);
     }
 
     #[test]
